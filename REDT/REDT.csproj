@@ -130,9 +130,7 @@
     <Compile Include="Main.Designer.cs">
       <DependentUpon>Main.cs</DependentUpon>
     </Compile>
-    <Compile Include="FindFoldersWorker.cs">
-      <SubType>Component</SubType>
-    </Compile>
+    <Compile Include="FolderScanner.cs" />
     <Compile Include="ListViewColumnSorter.cs" />
     <Compile Include="Program.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />

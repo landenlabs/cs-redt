@@ -1,317 +1,354 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.ComponentModel;
-using System.Data;
-using System.Drawing;
-using System.Text;
-using System.Windows.Forms;
-using System.IO;
-using System.Threading;
 using System.Diagnostics;
-using Microsoft.Win32;
-using System.Text.RegularExpressions;
+using System.Drawing;
+using System.IO;
+using System.Linq;
 using System.Reflection;
-using System.Security.AccessControl;
-using System.Security.Principal;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Win32;
+using nsREDT.Properties;
 
 namespace nsREDT
 {
-	public partial class Main : Form
+    public partial class Main : Form
     {
-        #region ---- Data Members
-		private FindFoldersWorker findFldWorker = null;
+        #region ---- Types and data members
 
-		private UInt32 maxFolders = 1000;
+        private enum State { Idle, Scanning, Deleting }
+        private enum EventType { Found, Deleted, Failed }
 
-        private List<string> ignoreLwr = new List<string>();
-        private List<Regex> ignoreRegex = new List<Regex>();
-        
-        private Dictionary<String, TreeNode> dir2Tree = null;
-        private Dictionary<String, String> protectedFolders = new Dictionary<string, string>();
-
-        // Empty folder list
-        private List<DirectoryInfo> emptyFolders = null;
-
-        // Registry keys
-		private string menuName = "Folder\\shell\\{0}";
-        private string command = "Folder\\shell\\{0}\\command";
-        
-		private bool stopDeleteProcess = false;
-
-        // Process states
-		private enum Processes
-		{
-			Scan, Search, Delete, Idle 
-		}
-
-		private Processes currentProcess = Processes.Idle;
-
-        private cSettings settings = null;
-
-        private PictureBox picIcon = new PictureBox();
-        private Label picLabel = new Label();
-
-        // private int DeleteStats = 0;
-
-        private class Stats
+        /// <summary>Message posted from a worker thread to the UI thread.</summary>
+        private struct FolderEvent
         {
-            // Directory scan stats.
-            public UInt32 totalFound = 0;
-            public UInt32 ignoredFolderCnt = 0;
-            public Dictionary<string, UInt32> counts = new Dictionary<string, UInt32>();
-
-            // Delete action stats.
-            public UInt32 deleteCnt = 0;
-            // Failed action stats
-            public UInt32 failedCnt = 0;
-        };
-
-        private Stats stats = new Stats();
-        private int iconKeyCount = 0;
-        #endregion 
-
-        /// <summary>
-		/// Constructor
-		/// </summary>
-        public Main(string[] cmdLineArgs)
-		{
-			if (!IsRunningAsAdmin()) {
-				if (RestartAsAdmin())
-					return; // exit current non-admin instance
-			}
-
-			// Your privileged code here
-			Console.WriteLine("Running with admin rights!");
-
-
-			InitializeComponent();
-
-            dirView.ListViewItemSorter = new ListViewColumnSorter(ListViewColumnSorter.SortDataType.eAlpha);
-
-            // Parse any command line arguments as path values.
-            if (cmdLineArgs.Length != 0)
-            {
-                string paths = "";
-                for (int argIdx = 0; argIdx < cmdLineArgs.Length; argIdx++)
-                {
-                    if (argIdx != 0)
-                        paths += ";";
-                    paths += Path.GetFullPath(cmdLineArgs[argIdx]);
-                }
-                this.folderTx.Text = paths;
-            }
-		}
-
-
-		bool IsRunningAsAdmin() {
-			var identity = WindowsIdentity.GetCurrent();
-			var principal = new WindowsPrincipal(identity);
-			return principal.IsInRole(WindowsBuiltInRole.Administrator);
-		}
-
-		bool RestartAsAdmin() {
-			var exeName = Assembly.GetExecutingAssembly().Location;
-			var startInfo = new ProcessStartInfo(exeName) {
-				UseShellExecute = true,
-				Verb = "runas" // triggers UAC prompt
-			};
-
-			try {
-				Process.Start(startInfo);
-				return true;
-			} catch {
-				Console.WriteLine("User declined elevation.");
-				return false;
-			}
-		}
-
-
-		protected override void OnClosing(CancelEventArgs e)
-        {
-            CloseLogFile();
-            base.OnClosing(e);
+            public EventType Type;
+            public DirectoryInfo Dir;
+            public bool HasTrash;
         }
 
-		/// <summary>
-		/// On load
-		/// </summary>
-		/// <param name="sender"></param>
-		/// <param name="e"></param>
-		private void Main_Load(object sender, EventArgs e)
+        /// <summary>Per tree-node state (stored in TreeNode.Tag). Only touched on the UI thread.</summary>
+        private class FolderInfo
         {
-            Assembly REDAssembly = Assembly.GetExecutingAssembly();
-            AssemblyName AssemblyName = REDAssembly.GetName();
+            public DirectoryInfo Dir;
+            public TreeNode Node;
+            public bool IsRoot, IsEmpty, HasTrash, Deletable, Protected, Deleted, Failed;
+            public string BaseKey = "folder";
+            public bool WillDelete { get { return Deletable && !Protected && !Deleted; } }
+        }
 
-            this.appTitleLb.Text += string.Format("{0}", AssemblyName.Version.ToString());
-            this.Text = string.Format("RED/T v{0}.{1} - Remove Empty Directories w/ Trash", 
-                    AssemblyName.Version.Major, AssemblyName.Version.Minor);
+        private State state = State.Idle;
+        private bool closeRequested;
+        private bool loading = true;
+        private CancellationTokenSource cancelSource;
 
-            this.menuName = String.Format(menuName, nsREDT.Properties.Resources.registry_name);
-            this.command = String.Format(command, nsREDT.Properties.Resources.registry_name);
+        // Worker threads only ever write to this queue; the UI timer drains it.
+        private readonly ConcurrentQueue<FolderEvent> events = new ConcurrentQueue<FolderEvent>();
+        private readonly System.Windows.Forms.Timer uiTimer = new System.Windows.Forms.Timer { Interval = 200 };
+        private FolderScanner scanner;
+        private int deleteProcessed, deleteTotal;
 
-            this.statusBar.Maximum = 100;
-            this.statusBar.Minimum = 0;
-            this.statusBar.Step = 5;
-            this.statusBar.MarqueeAnimationSpeed = 0;
+        private readonly Dictionary<string, TreeNode> dir2Tree = new Dictionary<string, TreeNode>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<FolderInfo> emptyFolders = new List<FolderInfo>();
 
-            #region Check for the registry key
+        // Legend counters: number of tree nodes currently showing each image key.
+        private readonly Dictionary<string, int> counts = new Dictionary<string, int>();
+        private readonly Dictionary<string, ListViewItem> legendItems = new Dictionary<string, ListViewItem>();
 
-            RegistryKey RegistryShellKey = Registry.ClassesRoot.OpenSubKey(menuName);
-            if (RegistryShellKey == null)
-                this.cbIntegrateIntoWindowsExplorer.Checked = false;
-            else
-                this.cbIntegrateIntoWindowsExplorer.Checked = true;
+        private string menuName = "Folder\\shell\\{0}";
+        private string command = "Folder\\shell\\{0}\\command";
+        private cSettings settings;
 
-            #endregion
+        private readonly object logLock = new object();
+        private TextWriter logWriter;
 
-            #region Set and display folder status icons
+        #endregion
 
-            Dictionary<string, string> legendIcons = new Dictionary<string, string>();
+        public Main(string[] cmdLineArgs)
+        {
+            InitializeComponent();
+            dirView.ListViewItemSorter = new ListViewColumnSorter();
+            dirView.ContextMenuStrip = CreateDirViewMenu();
+            uiTimer.Tick += (s, e) => DrainEvents();
 
-            legendIcons.Add("home", nsREDT.Properties.Resources.icon_root);
-            legendIcons.Add("folder", nsREDT.Properties.Resources.icon_default);
-            legendIcons.Add("folder_trash_files", nsREDT.Properties.Resources.icon_contains_trash);
+            if (cmdLineArgs.Length != 0)
+                folderTx.Text = string.Join(";", cmdLineArgs.Select(Path.GetFullPath));
+        }
 
-            legendIcons.Add("folder_hidden", nsREDT.Properties.Resources.icon_hidden_folder);
-            legendIcons.Add("folder_hidden_trash_files", nsREDT.Properties.Resources.icon_hidden_trash);
+        private void Main_Load(object sender, EventArgs e)
+        {
+            Version ver = Assembly.GetExecutingAssembly().GetName().Version;
+            appTitleLb.Text += ver.ToString();
+            Text = string.Format("RED/T v{0}.{1} - Remove Empty Directories w/ Trash", ver.Major, ver.Minor);
+            AddAdminButton();
+            if (Program.IsRunningAsAdmin())
+            {
+                Text += " (as admin)";
+                adminBtn.Enabled = false;
+            }
 
-            legendIcons.Add("folder_lock", nsREDT.Properties.Resources.icon_locked_folder);
-            legendIcons.Add("folder_lock_trash_files", nsREDT.Properties.Resources.icon_locked_trash);
+            menuName = string.Format(menuName, Resources.registry_name);
+            command = string.Format(command, Resources.registry_name);
+            using (RegistryKey key = Registry.ClassesRoot.OpenSubKey(menuName))
+                cbIntegrateIntoWindowsExplorer.Checked = key != null;
 
-            legendIcons.Add("folder_readonly", nsREDT.Properties.Resources.icon_readonly_folder);
-            legendIcons.Add("folder_readonly_trash", nsREDT.Properties.Resources.icon_readonly_trash);
-            this.iconKeyCount = legendIcons.Count;
+            statusBar.Minimum = 0;
+            statusBar.Maximum = 100;
+            statusBar.MarqueeAnimationSpeed = 0;
 
-            // Add icons to legend
+            BuildLegend();
+            Main_ResziseEnd(null, EventArgs.Empty);
+            ApplyMinimumSize();
+            LoadSettings();
+            loading = false;
+        }
+
+        #region ---- Run as admin
+
+        private Button adminBtn;
+
+        /// <summary>Small button at the right end of the tab strip (on the form, above the tab control).</summary>
+        private void AddAdminButton()
+        {
+            Rectangle tab = mainTab.GetTabRect(0);
+            adminBtn = new Button
+            {
+                Text = "As Admin",
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = new Padding(4, 0, 4, 0),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                UseVisualStyleBackColor = true,
+            };
+            new ToolTip().SetToolTip(adminBtn, "Request and run with Admin permissions");
+            adminBtn.Click += AdminBtn_Click;
+            Controls.Add(adminBtn);
+            adminBtn.Height = Math.Min(adminBtn.PreferredSize.Height, tab.Height);
+            adminBtn.Location = new Point(mainTab.Right - adminBtn.Width - 2,
+                mainTab.Top + tab.Top + (tab.Height - adminBtn.Height) / 2);
+            adminBtn.BringToFront();
+        }
+
+        /// <summary>Relaunch elevated with the current folders (UAC prompt), then close this window.</summary>
+        private void AdminBtn_Click(object sender, EventArgs e)
+        {
+            if (state != State.Idle)
+            {
+                showMsg("Cancel or wait for the current scan/delete before restarting as admin.");
+                return;
+            }
+            SaveSettings();     // The elevated copy reads red.config at startup.
+            string[] folders = folderTx.Text.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+            if (Program.RestartAsAdmin(folders))
+                Close();
+        }
+
+        #endregion
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (state != State.Idle)
+            {
+                // Let the background task finish cancelling, then close from FinishTask.
+                closeRequested = true;
+                cancelSource.Cancel();
+                e.Cancel = true;
+                return;
+            }
+            SaveSettings();
+            CloseLogFile();
+            base.OnFormClosing(e);
+        }
+
+        #region ---- Settings
+
+        private void LoadSettings()
+        {
+            settings = new cSettings(Path.Combine(Application.StartupPath, Resources.config_file));
+
+            if (folderTx.Text == "C:\\")
+                folderTx.Text = settings.Read("folder", Resources.start_folder);
+
+            cbKeepSystemFolders.Checked = settings.Read("keep_system_folders", bool.Parse(Resources.keep_system_folders));
+            cbIgnoreHiddenFolders.Checked = settings.Read("dont_scan_hidden_folders", bool.Parse(Resources.dont_scan_hidden_folders));
+            cbIgnore0kbFiles.Checked = settings.Read("ignore_0kb_files", bool.Parse(Resources.ignore_0kb_files));
+            cbDeleteReadonly.Checked = settings.Read("delete_readonly", bool.Parse(Resources.delete_readonly));
+            nuMaxDepth.Value = Clamp(nuMaxDepth, settings.Read("max_depth", int.Parse(Resources.max_depth)));
+            nuMaxFolder.Value = Clamp(nuMaxFolder, settings.Read("max_folders", int.Parse(Resources.max_folders)));
+            ignoreFilesTx.Text = FixText(settings.Read("ignore_files", Resources.ignore_files));
+            ignoreFoldersTx.Text = FixText(settings.Read("ignore_folders", Resources.ignore_folders));
+
+            logTb.Text = settings.Read("log_file", Resources.log_file);
+            if (string.IsNullOrEmpty(logTb.Text))
+                logTb.Text = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "redt.log");
+        }
+
+        private void SaveSettings()
+        {
+            if (settings == null)
+                return;
+            settings.Write("folder", folderTx.Text);
+            settings.Write("keep_system_folders", cbKeepSystemFolders.Checked);
+            settings.Write("dont_scan_hidden_folders", cbIgnoreHiddenFolders.Checked);
+            settings.Write("ignore_0kb_files", cbIgnore0kbFiles.Checked);
+            settings.Write("delete_readonly", cbDeleteReadonly.Checked);
+            settings.Write("max_depth", (int)nuMaxDepth.Value);
+            settings.Write("max_folders", (int)nuMaxFolder.Value);
+            settings.Write("ignore_files", ignoreFilesTx.Text);
+            settings.Write("ignore_folders", ignoreFoldersTx.Text);
+            settings.Write("log_file", logTb.Text);
+            settings.Save();
+        }
+
+        private static decimal Clamp(NumericUpDown nu, int value)
+        {
+            return Math.Max(nu.Minimum, Math.Min(nu.Maximum, value));
+        }
+
+        public static string FixText(string str)
+        {
+            return str.Replace(@"\r", "")
+                .Replace("\n", "\r\n")
+                .Replace(@"\n", "\r\n")
+                .Replace("\r\r", "\r");
+        }
+
+        private void cbKeepSystemFolders_CheckedChanged(object sender, EventArgs e)
+        {
+            if (!loading && !cbKeepSystemFolders.Checked &&
+                MessageBox.Show(this, FixText(Resources.warning_really_delete), Resources.warning,
+                    MessageBoxButtons.OKCancel, MessageBoxIcon.Asterisk) == DialogResult.Cancel)
+                cbKeepSystemFolders.Checked = true;
+        }
+
+        #endregion
+
+        #region ---- Legend and counters
+
+        private void BuildLegend()
+        {
             ImageList imageList = new ImageList();
             iconList.SmallImageList = imageList;
             iconList.StateImageList = imageList;
 
-            foreach (string key in legendIcons.Keys)
-            {
-                Image Icon = (Image)this.ilFolderIcons.Images[key];
-                int iconIdx = imageList.Images.Count;
-                imageList.Images.Add(key, Icon);
-                // iconList.Items.Add(legendIcons[key], iconIdx).SubItems.Add("");
-                iconList.Items.Add(legendIcons[key], key).SubItems.Add("");
-                stats.counts.Add(key, 0);
-            }
-
-            // Add directory tree color code icons
-            {
-                int imageIdx = imageList.Images.Count;
-                Bitmap image = new Bitmap(15, 15);
-                Graphics.FromImage(image).Clear(Color.Transparent);
-                imageList.Images.Add(image);
-                iconList.Items.Add("", imageIdx);
-                iconList.Items.Add("ColorKey:", imageIdx);
-            }
-
-            legendIcons.Clear();
-            legendIcons.Add("folder_warning", nsREDT.Properties.Resources.icon_warning);
-            legendIcons.Add("protected", nsREDT.Properties.Resources.icon_protected_folder);
-            legendIcons.Add("deleted", nsREDT.Properties.Resources.icon_deleted_folder);
-            foreach (string key in legendIcons.Keys)
-            {
-                Image Icon = (Image)this.ilFolderIcons.Images[key];
-                int iconIdx = imageList.Images.Count;
-                imageList.Images.Add(key, Icon);
-                // iconList.Items.Add(Icons[key], iconIdx).SubItems.Add("");
-                iconList.Items.Add(legendIcons[key], key).SubItems.Add("");
-                stats.counts.Add(key, 0);
-            }
-
-            {
-                int imageIdx = imageList.Images.Count;
-                Bitmap image = new Bitmap(15, 15);
-                Graphics.FromImage(image).Clear(Color.Gray);
-                imageList.Images.Add(image);
-                iconList.Items.Add("Will not touch", imageIdx);
-            }
-            {
-                int imageIdx = imageList.Images.Count;
-                Bitmap image = new Bitmap(15, 15);
-                Graphics.FromImage(image).Clear(Color.Red);
-                imageList.Images.Add(image);
-                iconList.Items.Add("Will be delete", imageIdx);
-            }
-            {
-                int imageIdx = imageList.Images.Count;
-                Bitmap image = new Bitmap(15, 15);
-                Graphics.FromImage(image).Clear(Color.Blue);
-                imageList.Images.Add(image);
-                iconList.Items.Add("Protected", imageIdx);
-            }
-
-            Main_ResziseEnd(null, EventArgs.Empty);     // resize dialogs
-            #endregion
-
-            #region Read config settings
-
-            // settings path:
-            string configPath = Path.Combine(Application.StartupPath, nsREDT.Properties.Resources.config_file);
-
-            // Settings object:
-            settings = new cSettings(configPath);
-
-            // Read folder from the config file
-			if (this.folderTx.Text == "C:\\")
-                this.folderTx.Text = this.settings.Read("folder", nsREDT.Properties.Resources.start_folder);
-
-            bool KeepSystemFolders = this.settings.Read("keep_system_folders", Boolean.Parse(nsREDT.Properties.Resources.keep_system_folders));
-
-            if (!KeepSystemFolders)
-                this.cbKeepSystemFolders.Tag = 1; // this disables the warning message
-
-            this.cbKeepSystemFolders.Checked = KeepSystemFolders;
-            this.cbIgnoreHiddenFolders.Checked = this.settings.Read("dont_scan_hidden_folders", Boolean.Parse(nsREDT.Properties.Resources.dont_scan_hidden_folders));
-            this.cbIgnore0kbFiles.Checked = this.settings.Read("ignore_0kb_files", Boolean.Parse(nsREDT.Properties.Resources.ignore_0kb_files));
-            this.cbDeleteReadonly.Checked = this.settings.Read("delete_readonly", Boolean.Parse(nsREDT.Properties.Resources.delete_readonly));
-
-            this.nuMaxDepth.Value = (int)this.settings.Read("max_depth", Int32.Parse(nsREDT.Properties.Resources.max_depth));
-            this.nuMaxFolder.Value = (int)this.settings.Read("max_folders", Int32.Parse(nsREDT.Properties.Resources.max_folders));
-
-            this.ignoreFilesTx.Text = FixText(this.settings.Read("ignore_files", nsREDT.Properties.Resources.ignore_files));
-
-            this.ignoreFoldersTx.Text = FixText(this.settings.Read("ignore_folders", nsREDT.Properties.Resources.ignore_folders));
-
-            this.logTb.Text = this.settings.Read("log_file", nsREDT.Properties.Resources.log_file);
-
-            if (string.IsNullOrEmpty(this.logTb.Text))
-                this.logTb.Text = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "redt.log");
-			if (!File.Exists(logTb.Text))
-				this.logTb.ForeColor = Color.Red;
-			else
-				this.logTb.ForeColor = Color.Black;
-            #endregion
+            AddLegendIcon(imageList, "home", Resources.icon_root);
+            AddLegendIcon(imageList, "folder", Resources.icon_default);
+            AddLegendIcon(imageList, "folder_trash_files", Resources.icon_contains_trash);
+            AddLegendIcon(imageList, "folder_hidden", Resources.icon_hidden_folder);
+            AddLegendIcon(imageList, "folder_hidden_trash_files", Resources.icon_hidden_trash);
+            AddLegendIcon(imageList, "folder_lock", Resources.icon_locked_folder);
+            AddLegendIcon(imageList, "folder_lock_trash_files", Resources.icon_locked_trash);
+            AddLegendIcon(imageList, "folder_readonly", Resources.icon_readonly_folder);
+            AddLegendIcon(imageList, "folder_readonly_trash", Resources.icon_readonly_trash);
+            AddLegendColor(imageList, Color.Transparent, "");
+            AddLegendColor(imageList, Color.Transparent, "ColorKey:");
+            AddLegendIcon(imageList, "folder_warning", Resources.icon_warning);
+            AddLegendIcon(imageList, "protected", Resources.icon_protected_folder);
+            AddLegendIcon(imageList, "deleted", Resources.icon_deleted_folder);
+            AddLegendColor(imageList, Color.Gray, "Will not touch");
+            AddLegendColor(imageList, Color.Red, "Will be deleted");
+            AddLegendColor(imageList, Color.Blue, "Protected");
         }
 
-        #region ---- Legend Stats and methods
-        /// <summary>
-        /// Clear statistic counters shown in legend.
-        /// </summary>
-        private void ClearStats()
+        private void AddLegendIcon(ImageList imageList, string key, string label)
         {
-            this.stats.deleteCnt =  
-                this.stats.ignoredFolderCnt = 
-                this.stats.totalFound = 0;
+            imageList.Images.Add(key, ilFolderIcons.Images[key]);
+            ListViewItem item = iconList.Items.Add(label, key);
+            item.SubItems.Add("0");
+            legendItems[key] = item;
+            counts[key] = 0;
+        }
 
-			this.stats.counts["deleted"] = 0; ;
-			this.stats.counts["protected"] = 0;   
-			this.stats.counts["folder_warning"] = 0;  
+        private void AddLegendColor(ImageList imageList, Color color, string label)
+        {
+            Bitmap image = new Bitmap(15, 15);
+            using (Graphics g = Graphics.FromImage(image))
+                g.Clear(color);
+            imageList.Images.Add(image);
+            iconList.Items.Add(label, imageList.Images.Count - 1);
+        }
 
-			List<string> keyList = new List<string>(this.stats.counts.Keys);
-            foreach (string key in keyList)
-                this.stats.counts[key] = 0;
+        private void DisplayStats()
+        {
+            foreach (KeyValuePair<string, ListViewItem> kv in legendItems)
+                kv.Value.SubItems[1].Text = counts[kv.Key].ToString("N0");
         }
 
         /// <summary>
-        /// Expand empty tree nodes which match clicked legend items.
+        /// The ONLY place a node's icon changes, so the legend counters always equal
+        /// the number of nodes showing each icon.
         /// </summary>
-        /// <param name="nodes"></param>
-        /// <param name="imageKey"></param>
-        /// <returns></returns>
-        private bool ExpandOnly(TreeNodeCollection nodes, string imageKey)
+        private void SetNodeKey(TreeNode node, string key)
+        {
+            if (node.ImageKey == key)
+                return;
+            if (!string.IsNullOrEmpty(node.ImageKey) && counts.ContainsKey(node.ImageKey))
+                counts[node.ImageKey]--;
+            if (counts.ContainsKey(key))
+                counts[key]++;
+            node.ImageKey = node.SelectedImageKey = key;
+        }
+
+        /// <summary>Recompute a folder's type icon and delete eligibility from its attributes.</summary>
+        private void Classify(FolderInfo info)
+        {
+            if (info.IsRoot)
+            {
+                info.BaseKey = "home";
+                return;
+            }
+
+            FileAttributes attr = 0;
+            try { attr = info.Dir.Attributes; } catch { /* treat as plain folder */ }
+
+            bool trash = info.HasTrash;
+            info.BaseKey = trash ? "folder_trash_files" : "folder";
+            info.Deletable = info.IsEmpty;
+
+            if ((attr & FileAttributes.Hidden) != 0)
+                info.BaseKey = trash ? "folder_hidden_trash_files" : "folder_hidden";
+            if ((attr & FileAttributes.System) != 0)
+            {
+                info.BaseKey = trash ? "folder_lock_trash_files" : "folder_lock";
+                info.Deletable &= !cbKeepSystemFolders.Checked;
+            }
+            if ((attr & FileAttributes.ReadOnly) != 0)
+            {
+                info.BaseKey = trash ? "folder_readonly_trash" : "folder_readonly";
+                info.Deletable &= cbDeleteReadonly.Checked;
+            }
+        }
+
+        /// <summary>Apply icon and color from the folder state.</summary>
+        private void ApplyVisual(FolderInfo info)
+        {
+            string key = info.Protected ? "protected"
+                : info.Deleted ? "deleted"
+                : info.Failed ? "folder_warning"
+                : info.BaseKey;
+            SetNodeKey(info.Node, key);
+            info.Node.ForeColor = info.Protected ? Color.Blue
+                : (info.IsRoot ? Color.Black : (info.WillDelete ? Color.Red : Color.Gray));
+        }
+
+        private void iconList_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            string key = iconList.SelectedItems.Count == 0 ? "" : iconList.SelectedItems[0].ImageKey;
+            if (string.IsNullOrEmpty(key) || key == "home")
+            {
+                tvFolders.ExpandAll();
+                return;
+            }
+            tvFolders.BeginUpdate();
+            tvFolders.CollapseAll();
+            ExpandOnly(tvFolders.Nodes, key);
+            tvFolders.EndUpdate();
+        }
+
+        private static bool ExpandOnly(TreeNodeCollection nodes, string imageKey)
         {
             bool expanded = false;
             foreach (TreeNode node in nodes)
@@ -322,967 +359,612 @@ namespace nsREDT
                     expanded = true;
                 }
             }
-
             return expanded;
         }
-        
-        /// <summary>
-        /// Expand only items selected in legend.
-        /// </summary>
-        /// <param name="sender"></param>
-        /// <param name="e"></param>
-        private void iconList_SelectedIndexChanged(object sender, EventArgs e)
-        {
-            if (iconList.SelectedIndices.Count == 0 || iconList.SelectedIndices[0] == 0)
-            {
-                tvFolders.ExpandAll();
-            }
-            else if (iconList.SelectedIndices[0] < iconKeyCount)
-            {
-                tvFolders.CollapseAll();
-                foreach (ListViewItem  iconItem in iconList.SelectedItems)
-                    ExpandOnly(tvFolders.Nodes, iconItem.ImageKey);
-            }
-        }
 
-        private int IndexOfImageKey(ListView.ListViewItemCollection items, string imageKey)
-        {
-            foreach (ListViewItem item in items)
-                if (item.ImageKey == imageKey)
-                    return item.Index;
-            throw new Exception("out of range");
-        }
-
-        /// <summary>
-        /// Display current statistics (in legend).
-        /// </summary>
-        private void DisplayStats()
-        {
-            // Update stats.
-            foreach (string key in this.stats.counts.Keys)
-            {
-                try
-                {
-                    int idx = IndexOfImageKey(this.iconList.Items, key);
-                    this.iconList.Items[idx].SubItems[1].Text = this.stats.counts[key].ToString("N0");
-                }
-                catch (Exception ex)
-                {
-                    LogMessage(ex.Message);
-                }
-            }
-        }
-
-        /// <summary>
-        /// Update Statistic counters based on image key.
-        /// </summary>
-        /// <param name="chg"></param>
-        /// <param name="key"></param>
-        /// <param name="_isEmpty"></param>
-        private void UpdateStats(int chg, string key, bool _isEmpty)
-        {
-            this.stats.counts[key]++;
-            this.stats.totalFound++;
-        }
         #endregion
 
-        #region ---- Misc Stuff
-        /// <summary>
-        /// Column header click fires sort.
-        /// Supports two tier sorting.
-        /// </summary>
-        private void ColumnClick(object sender, ColumnClickEventArgs e)
+        #region ---- Background task plumbing
+
+        private void SetState(State newState)
         {
-            ListView listView = sender as ListView;
-            ListViewColumnSorter sorter = listView.ListViewItemSorter as ListViewColumnSorter;
-            if (sorter == null)
-                return;
+            state = newState;
+            bool idle = newState == State.Idle;
+            scanBtn.Enabled = idle;
+            cancelBtn.Enabled = !idle;
+            deleteBtn.Enabled = idle && emptyFolders.Any(f => f.WillDelete);
+            dirViewDelBtn.Enabled = idle && dirView.SelectedItems.Count != 0;
+            tvFolders.ContextMenuStrip.Enabled = idle;
 
-            if (listView.Groups.Count != 0)
-                showMsg("Sorting does not work when in 'Group' mode");
-
-            // Determine if clicked column is already the column that is being sorted.
-            if (e.Column == sorter.SortColumn1)
+            if (newState == State.Scanning)
             {
-                // Reverse the current sort direction for this column.
-                if (sorter.Order1 == SortOrder.Ascending)
-                    sorter.Order1 = SortOrder.Descending;
-                else
-                    sorter.Order1 = SortOrder.Ascending;
+                statusBar.Style = ProgressBarStyle.Marquee;
+                statusBar.MarqueeAnimationSpeed = 100;
             }
             else
             {
-                // Set the column number that is to be sorted; default to ascending.
-                sorter.SortColumn2 = sorter.SortColumn1;
-                sorter.Order2 = sorter.Order1;
-                sorter.SortColumn1 = e.Column;
-                sorter.Order1 = SortOrder.Ascending;
+                statusBar.MarqueeAnimationSpeed = 0;
+                statusBar.Style = ProgressBarStyle.Blocks;
+                statusBar.Value = idle ? statusBar.Maximum : 0;
             }
 
-            // Clear old arrows and set new arrow
-            foreach (ColumnHeader colHdr in listView.Columns)
-                colHdr.ImageIndex = -1;
-
-            if (sorter.SortColumn1 != sorter.SortColumn2)
-                listView.Columns[sorter.SortColumn2].ImageIndex = (sorter.Order2 == SortOrder.Ascending) ? 2 : 3;
-
-            listView.Columns[sorter.SortColumn1].ImageIndex = (sorter.Order1 == SortOrder.Ascending) ? 0 : 1;
-
-            // Perform the sort with these new sort options.
-            if (listView != null)
-                listView.Sort();
+            if (idle) uiTimer.Stop(); else uiTimer.Start();
         }
 
-        public static string FixText(string _str) 
+        private async Task RunInBackground(State runState, Action<CancellationToken> work, Func<string> doneMessage)
         {
-			return _str.Replace(@"\r", "")
-				.Replace("\n", "\r\n")
-				.Replace(@"\n", "\r\n") // Environment.NewLine
-				.Replace("\r\r", "\r");
-		}
+            cancelSource = new CancellationTokenSource();
+            SetState(runState);
+            string message;
+            Exception error = null;
+            try
+            {
+                CancellationToken token = cancelSource.Token;
+                await Task.Run(() => work(token));
+                message = doneMessage();
+            }
+            catch (OperationCanceledException)
+            {
+                message = Resources.process_cancelled;
+            }
+            catch (Exception ex)
+            {
+                error = ex.GetBaseException();
+                message = error.Message;
+            }
 
-		private void UpdateDeleteStats()
+            // Apply the last results, go idle, THEN set the final status so nothing overwrites it.
+            DrainEvents();
+            cancelSource.Dispose();
+            cancelSource = null;
+            SetState(State.Idle);
+            statusLbl.Text = message;
+            LogMessage(message);
+
+            if (error != null)
+                showMsg(Resources.error + "\n\n" + error);
+            if (closeRequested)
+                Close();
+        }
+
+        /// <summary>
+        /// Apply queued worker results to the tree in one batch (runs on the UI thread every 200ms
+        /// while busy). Batching replaces one cross-thread message plus repaint per folder.
+        /// </summary>
+        private void DrainEvents()
         {
-			this.stats.counts["deleted"] = this.stats.deleteCnt;
-			this.stats.counts["protected"] = this.stats.failedCnt;  // or "folder_warning"
+            if (!events.IsEmpty)
+            {
+                tvFolders.BeginUpdate();
+                FolderEvent ev;
+                while (events.TryDequeue(out ev))
+                {
+                    if (ev.Type == EventType.Found)
+                        AddEmptyFolder(ev.Dir, ev.HasTrash);
+                    else
+                        MarkDeleteResult(ev.Dir, ev.Type == EventType.Deleted);
+                }
+                tvFolders.EndUpdate();
+                DisplayStats();
+            }
 
-			this.statusLbl.Text = String.Format(nsREDT.Properties.Resources.red_deleted, this.stats.deleteCnt);
-			DisplayStats();
+            if (state == State.Scanning && scanner != null)
+                statusLbl.Text = string.Format("Found {0:N0} of {1:N0}, checking: {2}",
+                    scanner.EmptyCount, scanner.FolderCount, scanner.CurrentFolder);
+            else if (state == State.Deleting)
+            {
+                int done = Volatile.Read(ref deleteProcessed);
+                statusBar.Value = Math.Min(done, statusBar.Maximum);
+                statusLbl.Text = string.Format(Resources.removing_empty_folders, done, deleteTotal);
+            }
         }
 
-		/// <summary>
-		/// Exit
-		/// </summary>
-		/// <param name="sender"></param>
-		/// <param name="e"></param>
-		private void ExitBtn_Click(object sender, EventArgs e)
-		{
-			this.Close();
+        private void CancelScanBtn_Click(object sender, EventArgs e)
+        {
+            if (cancelSource != null)
+                cancelSource.Cancel();
+            cancelBtn.Enabled = false;  // Buttons are restored when the task actually stops.
         }
+
         #endregion
 
-        #region ---- Scan Folders for Empty or Trash
+        #region ---- Scan
 
-        /// <summary>
-		/// Starts the Scan-Progress
-		/// </summary>
-		/// <param name="sender"></param>
-		/// <param name="e"></param>
-        private void ScanBtn_Click(object sender, EventArgs e)
+        private async void ScanBtn_Click(object sender, EventArgs e)
         {
-            ScanDirectories();
-        }
+            if (state != State.Idle)
+                return;
 
-        private void pause()
-        {
-            if ((this.findFldWorker.IsBusy == true) || (findFldWorker.CancellationPending == false))
-                findFldWorker.CancelAsync();
-        }
-
-		private bool ScanDirectories()
-		{
-            // OpenLogFile();
-            this.currentProcess = Processes.Search;
-
-            protectedFolders = new Dictionary<string, string>();
-            emptyFolders = new List<DirectoryInfo>();
-            dir2Tree = new Dictionary<string, TreeNode>();
-            ClearStats();
-
-			// Scan specified folders
-            string dirPaths = string.Empty;
-            foreach (string folderPath in this.folderTx.Text.Split(';'))
+            List<DirectoryInfo> roots = new List<DirectoryInfo>();
+            foreach (string path in folderTx.Text.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
             {
-                DirectoryInfo folderInfo = new DirectoryInfo(this.folderTx.Text);
-
-                if (!folderInfo.Exists)
-                {
-                    showMsg(nsREDT.Properties.Resources.error_dir_does_not_exist);
-                    LogMessage("Invalid " + folderPath);
-                    continue;
-                }
-                if (dirPaths.Length != 0)
-                    dirPaths += ";";
-                dirPaths += folderInfo.FullName;
-            }
-
-            if (dirPaths.Length == 0)
-                return false;
-
-            this.folderTx.Text = dirPaths;
-            this.settings.Write("folder", dirPaths);
-
-
-			// Update button states
-			this.cancelBtn.Enabled = true;
-			this.deleteBtn.Enabled = false;
-            this.scanBtn.Enabled = false;
-
-            // Reset TreeView
-            this.tvFolders.Nodes.Clear();
-
-
-			// Set marquee mode
-			this.statusBar.Style = ProgressBarStyle.Marquee;
-            this.statusLbl.Text = nsREDT.Properties.Resources.scanning_folders;
-
-            this.statusBar.Style = ProgressBarStyle.Marquee;
-            this.statusBar.MarqueeAnimationSpeed = 100;
-            this.StartFindProcess(dirPaths);
-            return true;
-        }
-
-		/// <summary>
-		/// Start searching for empty folders:
-		/// </summary>
-		void StartFindProcess(string dirPaths)
-		{
-            // OpenLogFile();
-            LogMessage("Find Started on " + dirPaths);
-			this.currentProcess = Processes.Scan;
-
-			emptyFolders = new List<DirectoryInfo>();
-
-			dir2Tree = new Dictionary<String, TreeNode>();
-            this.statusLbl.Text = nsREDT.Properties.Resources.searching_empty_folders;
-
-            #region Create root node
-
-            foreach (string dirPath in dirPaths.Split(';'))
-            {
-                DirectoryInfo dirInfo = new DirectoryInfo(dirPath);
-                TreeNode rootNode = new TreeNode(dirInfo.Name);
-                rootNode.Tag = dirInfo;
-                rootNode.ImageKey = "home";
-                rootNode.SelectedImageKey = "home";
-                this.tvFolders.Nodes.Add(rootNode);
-                dir2Tree.Add(dirInfo.FullName.TrimEnd('\\'), rootNode);
-            }
-
-            #endregion
-
-            #region Initialize the FolderFindWorker-Object
-
-            findFldWorker = new FindFoldersWorker();
-            findFldWorker.ProgressChanged += new ProgressChangedEventHandler(FFWorker_ProgressChanged);
-            findFldWorker.RunWorkerCompleted += new RunWorkerCompletedEventHandler(FFWorker_RunWorkerCompleted);
-
-            // set options:
-            if (!findFldWorker.SetIgnoreFiles(this.ignoreFilesTx.Text))
-                showMsg(nsREDT.Properties.Resources.error_ignore_settings);
-
-            if (!findFldWorker.SetIgnoreFolders(this.ignoreFoldersTx.Text))
-                showMsg(nsREDT.Properties.Resources.error_ignore_settings);
-
-            findFldWorker.Ignore0kbFiles = this.cbIgnore0kbFiles.Checked;
-            findFldWorker.IgnoreHiddenFolders = this.cbIgnoreHiddenFolders.Checked;
-            findFldWorker.KeepSystemFolders = this.cbKeepSystemFolders.Checked;
-
-            findFldWorker.MaxDepth = (UInt16)this.nuMaxDepth.Value;
-
-            // Start worker
-            findFldWorker.RunWorkerAsync(dirPaths); 
-
-            #endregion
-		}
-
-        /// <summary>
-        /// This function gets called on a status update of the find folder worker
-        /// </summary>
-        /// <param name="sender"></param>
-        /// <param name="e"></param>
-		void FFWorker_ProgressChanged(object sender, ProgressChangedEventArgs e)
-		{
-			if ((int)e.ProgressPercentage != -1)
-			{
-				// Just update the progress bar
-				this.statusLbl.Text = (string)e.UserState;
-                if (this.statusBar.Style != ProgressBarStyle.Marquee)
-				    this.statusBar.Value = (int)e.ProgressPercentage;
-			}
-			else
-			{
-				// Found a empty folder:
-				DirectoryInfo dirInfo = (DirectoryInfo)e.UserState;
-                emptyFolders.Add(dirInfo);
-                this.AddFolderToTreeView(dirInfo, true);
-			}
-
-            // Update of status slows down app and prevents foreground from reacting to user actions.
-            // TODO - throttle update of DisplayStats
-
-            if (((int)e.ProgressPercentage % 5) == 0)
-                DisplayStats();
-        }
-
-        /// <summary>
-        /// Adds a folder to the treeview
-        /// </summary>
-        /// <param name="Folder"></param>
-        /// <param name="_isEmpty"></param>
-        /// <returns></returns>
-		private TreeNode AddFolderToTreeView(DirectoryInfo Folder, bool _isEmpty)
-		{
-			// exists already:
-			if (dir2Tree.ContainsKey(Folder.FullName))
-			{
-				//dir2Tree[Folder.FullName].ImageKey = "folder_delete";
-                if (dir2Tree[Folder.FullName].ForeColor != Color.Red)
-                    UpdateStats(+1, "folder", true);
-
-				dir2Tree[Folder.FullName].ForeColor = Color.Red;
-				return dir2Tree[Folder.FullName];
-			}
-
-			TreeNode NewNode = new TreeNode(Folder.Name);
-			if (_isEmpty)
-            {
-				//NewNode.ImageKey = "folder_delete";
-				NewNode.ForeColor = Color.Red;
-            }
-			else
-            {
-				NewNode.ForeColor = Color.Gray;
-            }
-
-            bool ContainsTrash = (!(Folder.GetFiles().Length == 0) && _isEmpty);
-
-            NewNode.ImageKey = ContainsTrash ? "folder_trash_files" : "folder";
-        
-			if ((Folder.Attributes & FileAttributes.Hidden) == FileAttributes.Hidden)
-                NewNode.ImageKey = ContainsTrash ? "folder_hidden_trash_files" : "folder_hidden";
-
-		//	if ((Folder.Attributes & FileAttributes.Encrypted) == FileAttributes.Encrypted)
-        //        NewNode.ImageKey = ContainsTrash ? "folder_lock_trash_files" : "folder_lock";
-
-            if ((Folder.Attributes & FileAttributes.System) == FileAttributes.System)
-            {
-                NewNode.ImageKey = ContainsTrash ? "folder_lock_trash_files" : "folder_lock";
-                if (cbKeepSystemFolders.Checked)
-                    NewNode.ForeColor = Color.Gray;
-            }
-
-            if ((Folder.Attributes & FileAttributes.ReadOnly) == FileAttributes.ReadOnly)
-            {
-                NewNode.ImageKey = ContainsTrash ? "folder_readonly_trash" : "folder_readonly";
-                if (!cbDeleteReadonly.Checked)
-                    NewNode.ForeColor = Color.Gray;
-            }
-
-            UpdateStats(+1, NewNode.ImageKey, _isEmpty);
-            
-
-            // DEBUG
-            // System.Diagnostics.Debug.WriteLine(this.stats.emptyCnt.ToString()+ ", " + Folder.FullName + " " + NewNode.ImageKey);
-          
-            NewNode.SelectedImageKey = NewNode.ImageKey;
-
-			NewNode.Tag = Folder;
-
-#if false
-			if (Folder.Parent.FullName.Trim('\\') == this.startFolder.FullName.Trim('\\'))
-				this.rootNode.Nodes.Add(NewNode);
-			else 
-#endif
-            {
-                TreeNode ParentNode;
-                if (Folder.Parent != null)
-                {
-                    ParentNode = this.FindTreeNodeByFolder(Folder.Parent);
-                    ParentNode.Nodes.Add(NewNode);
-                }
+                DirectoryInfo dir = new DirectoryInfo(path.Trim());
+                if (dir.Exists)
+                    roots.Add(dir);
                 else
                 {
-                    // Should never get here
-                    string err = Folder.Name;
+                    showMsg(Resources.error_dir_does_not_exist);
+                    LogMessage("Invalid " + path);
                 }
-			}
+            }
+            if (roots.Count == 0)
+                return;
 
-			dir2Tree.Add(Folder.FullName, NewNode);
+            TrashMatcher matcher = CreateMatcher();
+            folderTx.Text = string.Join(";", roots.Select(d => d.FullName));
+            SaveSettings();
+            ResetResults();
+            foreach (DirectoryInfo root in roots)
+                AddRootNode(root);
 
-			NewNode.EnsureVisible();
+            scanner = new FolderScanner(matcher,
+                (dir, hasTrash) => events.Enqueue(new FolderEvent { Type = EventType.Found, Dir = dir, HasTrash = hasTrash }))
+            {
+                MaxDepth = (int)nuMaxDepth.Value,
+                IgnoreHiddenFolders = cbIgnoreHiddenFolders.Checked,
+                KeepSystemFolders = cbKeepSystemFolders.Checked,
+                IgnoreFolders = TrashMatcher.SplitLines(ignoreFoldersTx.Text),
+            };
 
-			return NewNode;
-		}
+            LogMessage("Find Started on " + folderTx.Text);
+            statusLbl.Text = Resources.searching_empty_folders;
+            FolderScanner current = scanner;
+            await RunInBackground(State.Scanning,
+                token => current.Scan(roots, token),
+                () => string.Format(Resources.found_x_empty_folders, current.EmptyCount, current.FolderCount)
+                      + string.Format(", ignored {0:N0}", current.IgnoredCount));
 
-
-        /// <summary>
-        /// Returns a TreeNode Object for a given Folder
-        /// </summary>
-        /// <param name="Folder"></param>
-        /// <returns></returns>
-        private TreeNode FindTreeNodeByFolder(DirectoryInfo dirInfo)
-		{
-			// Folder exists already:
-            if (dir2Tree.ContainsKey(dirInfo.FullName))
-                return dir2Tree[dirInfo.FullName];
-			else
-                return AddFolderToTreeView(dirInfo, false);
-		}
-
-
-        /// <summary>
-        /// 
-        /// </summary>
-        /// <param name="sender"></param>
-        /// <param name="e"></param>
-		void FFWorker_RunWorkerCompleted(object sender, RunWorkerCompletedEventArgs e)
-		{
-			FindFoldersWorker FindWorker = sender as FindFoldersWorker;
-
-			// First, handle the case where an exception was thrown.
-			if (e.Error != null)
-                showMsg(nsREDT.Properties.Resources.error + "\n\n" + e.Error.Message);
-			else if (e.Cancelled)
-                this.statusLbl.Text = nsREDT.Properties.Resources.process_cancelled;	
-			else
-			{
-				int cnt = dir2Tree.Count;
-                this.statusLbl.Text = String.Format(
-                    nsREDT.Properties.Resources.found_x_empty_folders, 
-                    FindWorker.EmptyFolderCount, 
-                    FindWorker.FolderCount);
-				e = null;
-                this.stats.ignoredFolderCnt += FindWorker.IgnoredFolderCount;
-			}
-
-            this.DisplayStats();
-            this.statusBar.MarqueeAnimationSpeed = 0;
-            this.statusBar.Style = ProgressBarStyle.Blocks;
-            this.statusBar.Value = this.statusBar.Maximum;
-
-			this.scanBtn.Enabled = true;
-			this.cancelBtn.Enabled = false;
-
-			findFldWorker.Dispose();
-			findFldWorker = null;
-
-            if (this.tvFolders.Nodes.Count != 0)
-                this.tvFolders.Nodes[0].EnsureVisible();
-
-            if (FindWorker.EmptyFolderCount != 0)
-			    this.deleteBtn.Enabled = true;
-
-			this.scanBtn.Text = nsREDT.Properties.Resources.btn_scan_again;
-
-			this.currentProcess = Processes.Idle;
-            LogMessage(this.statusLbl.Text);
-            // CloseLogFile();
+            if (tvFolders.Nodes.Count != 0)
+                tvFolders.Nodes[0].EnsureVisible();
+            scanBtn.Text = Resources.btn_scan_again;
         }
+
+        private TrashMatcher CreateMatcher()
+        {
+            TrashMatcher matcher = new TrashMatcher(ignoreFilesTx.Text, cbIgnore0kbFiles.Checked);
+            foreach (string warning in matcher.Warnings)
+                LogMessage("Ignore files: " + warning);
+            return matcher;
+        }
+
+        private void ResetResults()
+        {
+            tvFolders.Nodes.Clear();
+            dir2Tree.Clear();
+            emptyFolders.Clear();
+            dirView.Items.Clear();
+            foreach (string key in counts.Keys.ToList())
+                counts[key] = 0;
+            DisplayStats();
+        }
+
+        private static string PathKey(DirectoryInfo dir)
+        {
+            return dir.FullName.TrimEnd(Path.DirectorySeparatorChar);
+        }
+
+        private void AddRootNode(DirectoryInfo dir)
+        {
+            if (dir2Tree.ContainsKey(PathKey(dir)))
+                return;
+            FolderInfo info = new FolderInfo { Dir = dir, IsRoot = true };
+            info.Node = new TreeNode(dir.FullName) { Tag = info };
+            tvFolders.Nodes.Add(info.Node);
+            dir2Tree.Add(PathKey(dir), info.Node);
+            Classify(info);
+            ApplyVisual(info);
+        }
+
+        /// <summary>Find the tree node for a folder, creating it (and missing parents) as non-empty.</summary>
+        private TreeNode FindOrCreateNode(DirectoryInfo dir)
+        {
+            TreeNode node;
+            if (dir2Tree.TryGetValue(PathKey(dir), out node))
+                return node;
+
+            FolderInfo info = new FolderInfo { Dir = dir };
+            info.Node = new TreeNode(dir.Name) { Tag = info };
+            Classify(info);
+            ApplyVisual(info);
+
+            TreeNodeCollection parentNodes = dir.Parent != null ? FindOrCreateNode(dir.Parent).Nodes : tvFolders.Nodes;
+            parentNodes.Add(info.Node);
+            dir2Tree.Add(PathKey(dir), info.Node);
+            return info.Node;
+        }
+
+        private void AddEmptyFolder(DirectoryInfo dir, bool hasTrash)
+        {
+            TreeNode node = FindOrCreateNode(dir);
+            FolderInfo info = (FolderInfo)node.Tag;
+            info.Dir = dir;
+            info.IsEmpty = true;
+            info.HasTrash = hasTrash;
+            Classify(info);
+            ApplyVisual(info);
+            emptyFolders.Add(info);
+
+            for (TreeNode p = node.Parent; p != null && !p.IsExpanded; p = p.Parent)
+                p.Expand();
+        }
+
         #endregion
 
-        /// <summary>
-		/// Let's the user select a folder
-		/// </summary>
-		/// <param name="sender"></param>
-		/// <param name="e"></param>
-		private void ChooseFolderBtn_Click(object sender, EventArgs e)
-		{
-			FolderBrowserDialog dlgFolder = new FolderBrowserDialog();
+        #region ---- Delete
 
-			dlgFolder.Description = nsREDT.Properties.Resources.please_select;
-			dlgFolder.ShowNewFolderButton = false;
-
-            if (this.folderTx.Text != "")
-            {
-                DirectoryInfo dir = new DirectoryInfo(this.folderTx.Text);
-
-                if (dir.Exists)
-                    dlgFolder.SelectedPath = this.folderTx.Text;
-            }
-
-			if (dlgFolder.ShowDialog() == DialogResult.OK)
-				this.folderTx.Text = dlgFolder.SelectedPath;	
-
-			dlgFolder.Dispose();
-			dlgFolder = null;
-		}
-
-        /// <summary>
-        /// User clicks twice on a folder
-        /// </summary>
-        /// <param name="sender"></param>
-        /// <param name="e"></param>
-        private void FolderTree_DoubleClick(object sender, EventArgs e)
+        private void DeleteBtn_Click(object sender, EventArgs e)
         {
-            this.OpenFolder();
+            StartDelete(emptyFolders);
+        }
+
+        private void DeleteFoldersOnBranchMenu_Click(object sender, EventArgs e)
+        {
+            FolderInfo branch = SelectedFolder();
+            if (branch != null)
+                StartDelete(emptyFolders.Where(f => IsUnder(f.Dir, branch.Dir)));
+        }
+
+        private void dirViewDelBtn_Click(object sender, EventArgs e)
+        {
+            DeleteSelectedDirViewItems();
+        }
+
+        /// <summary>Same cleanup + delete as the main page, limited to the selected rows.
+        /// Deleted rows drop out of the list when it reloads after the delete.</summary>
+        private void DeleteSelectedDirViewItems()
+        {
+            StartDelete(dirView.SelectedItems.Cast<ListViewItem>().Select(item => (FolderInfo)item.Tag).ToList());
+        }
+
+        /// <summary>Right-click menu for the EmptyDirs list: Delete, plus Open when one row is selected.</summary>
+        private ContextMenuStrip CreateDirViewMenu()
+        {
+            ContextMenuStrip menu = new ContextMenuStrip();
+            ToolStripMenuItem deleteItem = new ToolStripMenuItem("Delete", ilFolderIcons.Images["deleted"],
+                (s, e) => DeleteSelectedDirViewItems());
+            ToolStripMenuItem openItem = new ToolStripMenuItem("Open", ilFolderIcons.Images["folder"],
+                (s, e) => OpenInExplorer(((FolderInfo)dirView.SelectedItems[0].Tag).Dir));
+            menu.Items.AddRange(new ToolStripItem[] { deleteItem, openItem });
+
+            menu.Opening += (s, e) =>
+            {
+                int selected = dirView.SelectedItems.Count;
+                e.Cancel = selected == 0;
+                deleteItem.Enabled = state == State.Idle;
+                openItem.Visible = selected == 1;
+            };
+            return menu;
+        }
+
+        private static bool IsUnder(DirectoryInfo dir, DirectoryInfo baseDir)
+        {
+            string basePath = PathKey(baseDir);
+            string path = PathKey(dir);
+            return path.Equals(basePath, StringComparison.OrdinalIgnoreCase)
+                || path.StartsWith(basePath + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private async void StartDelete(IEnumerable<FolderInfo> candidates)
+        {
+            if (state != State.Idle)
+                return;
+
+            TrashMatcher matcher = CreateMatcher();
+
+            // Snapshot on the UI thread; deepest paths first so children go before parents.
+            List<DirectoryInfo> targets = candidates
+                .Where(f => f.WillDelete)
+                .Select(f => f.Dir)
+                .OrderByDescending(d => d.FullName.Length)
+                .ToList();
+            if (targets.Count == 0)
+                return;
+
+            bool deleteReadonly = cbDeleteReadonly.Checked;
+            int deleted = 0, failed = 0;
+            deleteProcessed = 0;
+            deleteTotal = targets.Count;
+            statusBar.Maximum = targets.Count;
+            statusLbl.Text = Resources.rem_empty_folders;
+
+            await RunInBackground(State.Deleting, token =>
+            {
+                foreach (DirectoryInfo dir in targets)
+                {
+                    token.ThrowIfCancellationRequested();
+                    bool ok = FolderDeleter.TryDelete(dir, matcher, deleteReadonly, LogMessage);
+                    if (ok) deleted++; else failed++;
+                    events.Enqueue(new FolderEvent { Type = ok ? EventType.Deleted : EventType.Failed, Dir = dir });
+                    Interlocked.Increment(ref deleteProcessed);
+                }
+            },
+            () => string.Format(Resources.red_deleted, deleted) + string.Format(" (failed {0:N0})", failed));
+
+            if (mainTab.SelectedTab == tabEmpDir)
+                LoadDirView();
+        }
+
+        private void MarkDeleteResult(DirectoryInfo dir, bool deleted)
+        {
+            TreeNode node;
+            if (!dir2Tree.TryGetValue(PathKey(dir), out node))
+                return;
+            FolderInfo info = (FolderInfo)node.Tag;
+            info.Deleted = deleted;
+            info.Failed = !deleted;
+            ApplyVisual(info);
+        }
+
+        #endregion
+
+        #region ---- Tree context menu
+
+        private FolderInfo SelectedFolder()
+        {
+            return tvFolders.SelectedNode == null ? null : tvFolders.SelectedNode.Tag as FolderInfo;
         }
 
         private void FolderTree_MouseClick(object sender, MouseEventArgs e)
         {
-            TreeNode TvNode = this.tvFolders.GetNodeAt(e.X, e.Y);
-            this.tvFolders.SelectedNode = TvNode;
+            tvFolders.SelectedNode = tvFolders.GetNodeAt(e.X, e.Y);
         }
 
-		/// <summary>
-		/// User hit's cancel
-		/// </summary>
-		/// <param name="sender"></param>
-		/// <param name="e"></param>
-		private void CancelScanBtn_Click(object sender, EventArgs e)
-		{
-			if (this.currentProcess == Processes.Scan && this.findFldWorker != null)
-			{
-				if ((this.findFldWorker.IsBusy == true) || (findFldWorker.CancellationPending == false))
-					findFldWorker.CancelAsync();
+        private void FolderTree_DoubleClick(object sender, EventArgs e)
+        {
+            OpenFolder();
+        }
 
-				this.scanBtn.Enabled = true;
-				
-			}
-			else if (this.currentProcess == Processes.Delete)
-			{
-				this.stopDeleteProcess = true;
-				this.scanBtn.Enabled = true;
-				this.deleteBtn.Enabled = false;
-			}
+        private void OpenFolderMenu_Click(object sender, EventArgs e)
+        {
+            OpenFolder();
+        }
 
-			this.cancelBtn.Enabled = false;
-
-			this.currentProcess = Processes.Idle;
-		}
-
-        /// <summary>
-        /// Opens a folder
-        /// </summary>
         private void OpenFolder()
         {
-            string path = this.GetSelectedFolderPath();
+            FolderInfo info = SelectedFolder();
+            if (info != null)
+                OpenInExplorer(info.Dir);
+        }
 
-            if (path == "")
+        private static void OpenInExplorer(DirectoryInfo dir)
+        {
+            Process.Start(Path.Combine(Environment.GetEnvironmentVariable("SystemRoot"), "explorer.exe"),
+                "/e,\"" + dir.FullName + "\"");
+        }
+
+        /// <summary>Protect a folder and its ancestors for this session.</summary>
+        private void ProtectFolderFromBeingDeletedMenu_Click(object sender, EventArgs e)
+        {
+            for (TreeNode node = tvFolders.SelectedNode; node != null; node = node.Parent)
+                SetProtected(node, true, false);
+            DisplayStats();
+        }
+
+        /// <summary>Remove protection from a folder and its descendants.</summary>
+        private void UnProtectFolderMenu_Click(object sender, EventArgs e)
+        {
+            if (tvFolders.SelectedNode != null)
+                SetProtected(tvFolders.SelectedNode, false, true);
+            DisplayStats();
+        }
+
+        private void SetProtected(TreeNode node, bool protect, bool recurse)
+        {
+            FolderInfo info = (FolderInfo)node.Tag;
+            info.Protected = protect;
+            ApplyVisual(info);
+            if (recurse)
+                foreach (TreeNode child in node.Nodes)
+                    SetProtected(child, protect, true);
+        }
+
+        /// <summary>Add folder to the permanent ignore list (settings tab).</summary>
+        private void ProtectFolderMenu_Click(object sender, EventArgs e)
+        {
+            FolderInfo info = SelectedFolder();
+            if (info == null)
                 return;
-
-            string windows_folder = Environment.GetEnvironmentVariable("SystemRoot");
-
-            Process.Start(windows_folder + "\\explorer.exe", "/e,\"" + path + "\"");
+            mainTab.SelectedIndex = 1;
+            ignoreFoldersTx.Text += "\r\n" + info.Dir.FullName;
         }
 
-
-        /// <summary>
-        /// Returns the selected folder path
-        /// </summary>
-        /// <returns></returns>
-		private string GetSelectedFolderPath()
-		{
-			if (this.tvFolders.SelectedNode != null && this.tvFolders.SelectedNode.Tag != null)
-			{
-				DirectoryInfo folder = (DirectoryInfo)this.tvFolders.SelectedNode.Tag;
-				return folder.FullName;
-			}
-			return "";
-		}
-
-
-		/// <summary>
-		/// Integrates RED into the Windows explorer
-		/// </summary>
-		/// <param name="sender"></param>
-		/// <param name="e"></param>
-		private void AddToExplorer_CheckedChanged(object sender, EventArgs e)
-		{
-			RegistryKey regmenu = null;
-			RegistryKey regcmd = null;
-
-			CheckBox cb = (CheckBox)sender;
-
-			if (cb.Checked)
-			{
-				try
-				{
-					if (IsRunningAsAdmin()) {
-						regmenu = Registry.ClassesRoot.CreateSubKey(menuName);
-						if (regmenu != null)
-							regmenu.SetValue("", nsREDT.Properties.Resources.registry_name);
-
-						regcmd = Registry.ClassesRoot.CreateSubKey(command);
-						if (regcmd != null)
-							regcmd.SetValue("", Application.ExecutablePath + " \"%1\"");
-					} else {
-						showMsg("Warning\nNormal permission does not allow registering REDT into windows explorer menu");
-					}
-				}
-				catch (Exception ex)
-				{
-					showMsg( ex.ToString());
-				}
-				finally
-				{
-					if (regmenu != null)
-						regmenu.Close();
-					if (regcmd != null)
-						regcmd.Close();
-				}
-			}
-			else 
-            {
-				try
-				{
-					RegistryKey reg = Registry.ClassesRoot.OpenSubKey(command);
-					if (reg != null)
-					{
-						reg.Close();
-						Registry.ClassesRoot.DeleteSubKey(command);
-					}
-					reg = Registry.ClassesRoot.OpenSubKey(menuName);
-					if (reg != null)
-					{
-						reg.Close();
-						Registry.ClassesRoot.DeleteSubKey(menuName);
-					}
-				}
-				catch (Exception ex)
-				{
-					showMsg(nsREDT.Properties.Resources.error + "\n\n" + this, ex.ToString());
-				}
-			}
-        }
-
-        #region ---- Delete Empty (or w/trash) Directory Folders
-
-        /// <summary>
-        /// Deletes all empty folders
-        /// </summary>
-        /// <param name="sender"></param>
-        /// <param name="e"></param>
-		private void DeleteBtn_Click(object sender, EventArgs e)
-		{
-            DoDelete(emptyFolders, string.Empty);
-        }
-
-        /// <summary>
-        /// Parse Ignore File list (convert all to lowercase).
-        ///   If the file pattern contains * convert to regular expression ".*"
-        ///   If the file pattern is wrapped in slashes, convert to regular expression
-        ///   Else assume text
-        /// </summary>
-        private void GetIgnoreFiles()
+        private void MakeFolderWriteableMenu_Click(object sender, EventArgs e)
         {
-            ignoreLwr.Clear();
-            ignoreRegex.Clear();
+            MakeWriteable(tvFolders.SelectedNode, false);
+        }
 
-            string[] ignoreFiles = FormatAndSplit(this.ignoreFilesTx.Text);
-            foreach (string pattern in ignoreFiles)
+        private void MakeFoldersWriteableMenu_Click(object sender, EventArgs e)
+        {
+            MakeWriteable(tvFolders.SelectedNode, true);
+        }
+
+        private void MakeWriteable(TreeNode node, bool recurse)
+        {
+            if (node == null)
+                return;
+            FolderInfo info = (FolderInfo)node.Tag;
+            try
             {
-                if (pattern.Contains("*"))
+                if (!info.Protected && (info.Dir.Attributes & FileAttributes.ReadOnly) != 0)
                 {
-                    string regStr = Regex.Escape(pattern.ToLower());
-                    regStr = regStr.Replace("\\*", ".*");
-                    ignoreRegex.Add(new Regex("^" + regStr + "$"));
-                }
-                else if (pattern.StartsWith("/") && pattern.EndsWith("/"))
-                {
-                    ignoreRegex.Add(new Regex(pattern.ToLower().Substring(1, pattern.Length - 2)));
-                }
-                else
-                {
-                    ignoreLwr.Add(pattern.ToLower());
+                    info.Dir.Attributes &= ~FileAttributes.ReadOnly;
+                    Classify(info);
+                    ApplyVisual(info);
                 }
             }
-        }
-
-        private void DoDelete(List<DirectoryInfo> emptyDirs, string baseDir)
-        {
-            this.statusLbl.Text = nsREDT.Properties.Resources.rem_empty_folders;
-
-			this.currentProcess = Processes.Delete;
-			this.stopDeleteProcess = false;
-
-			this.scanBtn.Enabled = false;
-			this.cancelBtn.Enabled = true;
-
-			UInt32 deletedFolderCount = 0;
-            UInt32 failedFolderCount = 0;
-
-            this.statusBar.Maximum = emptyDirs.Count;
-            this.statusBar.Minimum = 0;
-            this.statusBar.Step = 5;
-
-            GetIgnoreFiles();
-
-            UInt32 FolderCount = (UInt32)emptyDirs.Count;
-
-			for (int i = 0; (i < emptyDirs.Count && !this.stopDeleteProcess); i++)
-			{
-				DirectoryInfo Folder = emptyDirs[i];
-
-                if (Folder.FullName.Contains(baseDir) == false)
-                    continue;
-
-                // Do not delete protected folders:
-                if (!this.protectedFolders.ContainsKey(Folder.FullName))
-                {
-                    if (this.SecureDelete(Folder))
-                    {
-                        this.statusLbl.Text = String.Format(nsREDT.Properties.Resources.removing_empty_folders, (i + 1), FolderCount);
-                        this.MarkAsDeleted(Folder);
-                        deletedFolderCount++;
-                    }
-                    else
-                    {
-                        this.MarkAsWarning(Folder);
-                        failedFolderCount++;
-                    }
-
-                    Application.DoEvents();
-
-                    // Thread.Sleep(TimeSpan.FromMilliseconds((double)this.nuMaxFolder.Value));
-                }
-				
-                this.statusBar.Value = i;
-
-			}
-
-            this.statusBar.Value = this.statusBar.Maximum;
-
-            this.statusLbl.Text = String.Format(nsREDT.Properties.Resources.found_x_empty_folders, 
-                    deletedFolderCount, failedFolderCount);
-
-            #region Update delete stats
-            this.stats.deleteCnt += deletedFolderCount;
-            this.stats.failedCnt += failedFolderCount;
-
-			UpdateDeleteStats();
-            LogMessage(string.Format("Deleted {0}, Failed to delete {1}", 
-                    deletedFolderCount, failedFolderCount));
-
-            #endregion
-
-			this.deleteBtn.Enabled = false;
-			this.scanBtn.Enabled = true;
-			this.cancelBtn.Enabled = false;
-
-			this.currentProcess = Processes.Idle;
-		}
-
-
-        /// <summary>
-        /// Marks a folder with the "warning" icon
-        /// </summary>
-        /// <param name="Folder"></param>
-		private void MarkAsWarning(DirectoryInfo Folder)
-		{
-			TreeNode FNode = this.FindTreeNodeByFolder(Folder);
-            FNode.ImageKey = "folder_warning";
-            FNode.SelectedImageKey = "folder_warning";
-            FNode.EnsureVisible();
-		}
-
-
-        /// <summary>
-        /// Marks a folder with the "deleted" icon
-        /// </summary>
-        /// <param name="Folder"></param>
-		private void MarkAsDeleted(DirectoryInfo Folder)
-		{
-			TreeNode FNode = this.FindTreeNodeByFolder(Folder);
-			FNode.ImageKey = "deleted";
-            FNode.SelectedImageKey = "deleted";
-            FNode.EnsureVisible();
-		}
-
-        /// <summary>
-        /// Finally delete a folder (with security checks before)
-        /// </summary>
-        /// <param name="Folder"></param>
-        /// <returns></returns>
-		private bool SecureDelete(DirectoryInfo Folder)
-		{
-            if (!Directory.Exists(Folder.FullName))
-                return false;
-
-            if (cbDeleteReadonly.Checked &&
-                        (Folder.Attributes & FileAttributes.ReadOnly) == FileAttributes.ReadOnly)
+            catch (Exception ex)
             {
-                try
-                { 
-                    Folder.Attributes -= FileAttributes.ReadOnly;
-                }
-                catch (Exception ex)
-                {
-                    LogMessage(ex.Message);
-                }
+                statusLbl.Text = ex.Message;
+                LogMessage("Make Writable " + info.Dir.FullName + " " + ex.Message);
             }
 
-            this.CleanupFolder(Folder);
-
-            // last security check (for files):
-			if (Folder.GetFiles().Length == 0 && Folder.GetDirectories().Length == 0)
-			{
-                try
-                {
-                    Folder.Delete();
-                    LogMessage(Folder.FullName);
-                    return true;
-                }
-                catch (Exception ex)
-                {
-                    LogMessage(ex.Message);
-                    return false;
-                }
-			}
-			return false;
-		}
-
-        
-        /// <summary>
-        /// This function deletes file trash (0 kb files or user given files)
-        /// </summary>
-        /// <param name="_StartFolder"></param>
-        private void CleanupFolder(DirectoryInfo startFolder)
-        {
-            // Read files:
-            FileInfo[] Files = startFolder.GetFiles();
-
-            if (Files != null && Files.Length != 0)
-            {
-                // loop trough files and cancel if containsFiles == true
-                for (int f = 0; f < Files.Length; f++)
-                {
-                    try
-                    {
-                        FileInfo file = Files[f];
-
-                        bool matches_a_pattern = false;
-                        if (this.cbIgnore0kbFiles.Checked && file.Length == 0)
-                            matches_a_pattern = true;
-
-                        string fileLwr = file.Name.ToLower();
-                        for (int p = 0; (p < ignoreLwr.Count && !matches_a_pattern); p++)
-                        {
-                            string pattern = ignoreLwr[p];
-                            if (pattern == fileLwr)
-                                matches_a_pattern = true;
-                        }
-
-                        for (int p = 0; (p < ignoreRegex.Count && !matches_a_pattern); p++)
-                        {
-                            Regex pattern = ignoreRegex[p];
-                            if (pattern.IsMatch(fileLwr))
-                                matches_a_pattern = true;
-                        }
-
-                        // If only one file is good, then stop.
-                        if (matches_a_pattern)
-                        {
-                            if (cbDeleteReadonly.Checked &&
-                                (file.Attributes & FileAttributes.ReadOnly) == FileAttributes.ReadOnly)
-                                file.Attributes -= FileAttributes.ReadOnly;
-                            file.Delete();
-                        }
-
-                    }
-                    catch (Exception ex)
-                    {
-                        System.Diagnostics.Debug.WriteLine("Failed to access " + Files[f] + " " + ex.Message);
-                    }
-                }
-            }
+            if (recurse)
+                foreach (TreeNode child in node.Nodes)
+                    MakeWriteable(child, true);
+            DisplayStats();
         }
- 
-        private String[] FormatAndSplit(string _pattern)
-        {
-            _pattern = _pattern.Replace("\r\n", "\n");
-            _pattern = _pattern.Replace("\r", "\n");            
-            return _pattern.Split('\n');
-        }
+
         #endregion
 
+        #region ---- Directory list view tab
+
+        private void MainTab_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            if (mainTab.SelectedTab == tabEmpDir)
+                LoadDirView();
+        }
+
+        private void applyFltBtn_Click(object sender, EventArgs e)
+        {
+            LoadDirView();
+        }
+
+        private void LoadDirView()
+        {
+            Regex regEx;
+            try
+            {
+                regEx = new Regex(filterTx.Text, RegexOptions.IgnoreCase);
+            }
+            catch (ArgumentException ex)
+            {
+                MessageBox.Show("Invalid Filter, " + ex.Message + RegexHelp);
+                regEx = new Regex(".*");
+            }
+
+            int max = (int)nuMaxFolder.Value;
+            dirView.BeginUpdate();
+            dirView.Items.Clear();
+            foreach (FolderInfo info in emptyFolders.Where(f => !f.Deleted && regEx.IsMatch(f.Dir.FullName)).Take(max))
+            {
+                DirectoryInfo dir = info.Dir;
+                ListViewItem item = new ListViewItem(dir.FullName) { Tag = info };
+                item.SubItems.Add(dir.Name);
+                item.SubItems.Add(new ListViewItem.ListViewSubItem(item, dir.LastAccessTime.ToString("G")) { Tag = dir.LastAccessTime });
+                item.SubItems.Add(new ListViewItem.ListViewSubItem(item, dir.CreationTime.ToString("G")) { Tag = dir.CreationTime });
+                item.SubItems.Add(dir.Attributes.ToString());
+                if (info.Failed)
+                    item.BackColor = Color.LightPink;
+                dirView.Items.Add(item);
+            }
+            dirView.EndUpdate();
+            dirViewCountTxt.Text = dirView.Items.Count.ToString("N0");
+            dirViewDelBtn.Enabled = dirViewIgnoreBtn.Enabled = false;
+        }
+
+        private const string RegexHelp =
+              "\n ---\n"
+            + " .  Match any character except newline \n"
+            + "\\w  Match any alphanumeric character \n"
+            + "\\s  Match any whitespace character \n"
+            + "\\d  Match any digit \n"
+            + "\\b  Match the beginning or end of a word \n"
+            + "^   Match the beginning of the string \n"
+            + "$   Match the end of the string \n\n"
+            + "*   Repeat previous any number of times \n"
+            + "?   Repeat previous zero or one time \n"
+            + "+   Repeat previous one or more \n";
+
+        /// <summary>Drop selected folders from the delete list (for this session).</summary>
+        private void dirViewIgnBtn_Click(object sender, EventArgs e)
+        {
+            foreach (ListViewItem item in dirView.SelectedItems)
+            {
+                emptyFolders.Remove((FolderInfo)item.Tag);
+                dirView.Items.Remove(item);
+            }
+            deleteBtn.Enabled = state == State.Idle && emptyFolders.Any(f => f.WillDelete);
+        }
+
+        private void dirView_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            dirViewCountTxt.Text = dirView.SelectedItems.Count.ToString("N0");
+            dirViewIgnoreBtn.Enabled = dirView.SelectedItems.Count != 0;
+            dirViewDelBtn.Enabled = dirViewIgnoreBtn.Enabled && state == State.Idle;
+        }
+
+        private void ColumnClick(object sender, ColumnClickEventArgs e)
+        {
+            ListView listView = (ListView)sender;
+            ListViewColumnSorter sorter = listView.ListViewItemSorter as ListViewColumnSorter;
+            if (sorter != null)
+            {
+                sorter.SelectColumn(e.Column);
+                listView.Sort();
+            }
+        }
+
+        #endregion
+
+        #region ---- Misc UI
+
+        private void ExitBtn_Click(object sender, EventArgs e)
+        {
+            Close();
+        }
+
+        private void ChooseFolderBtn_Click(object sender, EventArgs e)
+        {
+            using (FolderBrowserDialog dlg = new FolderBrowserDialog())
+            {
+                dlg.Description = Resources.please_select;
+                dlg.ShowNewFolderButton = false;
+                if (Directory.Exists(folderTx.Text))
+                    dlg.SelectedPath = folderTx.Text;
+                if (dlg.ShowDialog() == DialogResult.OK)
+                    folderTx.Text = dlg.SelectedPath;
+            }
+        }
+
+        private void Main_DragDrop(object sender, DragEventArgs e)
+        {
+            string[] paths = (string[])e.Data.GetData(DataFormats.FileDrop, false);
+            folderTx.Text = string.Join(";", paths);
+        }
+
+        private void Main_DragEnter(object sender, DragEventArgs e)
+        {
+            e.Effect = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+        }
+
+        private void Main_ResziseEnd(object sender, EventArgs e)
+        {
+            splitLeftRight.SplitterDistance = splitLeftRight.Width - 200;
+            iconList.Columns[0].Width = iconList.Width * 2 / 3;
+            iconList.Columns[1].Width = iconList.Width / 3;
+        }
 
         /// <summary>
-        /// Part of the drag & drop functions 
-        /// (you can drag a folder into RED)
+        /// Prevent the form from shrinking so far that the bottom button row overlaps
+        /// (Exit is right-anchored, the rest left-anchored) or the non-scrollable icon
+        /// legend clips its rows. Measured at runtime so font/DPI auto-scaling is included.
         /// </summary>
-        /// <param name="sender"></param>
-        /// <param name="e"></param>
-		private void Main_DragDrop(object sender, DragEventArgs e)
-		{
-			string[] s = (string[])e.Data.GetData(DataFormats.FileDrop, false);
-
-			if (s.Length == 1)
-				this.folderTx.Text = s[0];
-			else
-                showMsg(nsREDT.Properties.Resources.error_only_one_folder);
-		}
-
-        /// <summary>
-        /// Part of the drag & drop functions 
-        /// (you can drag a folder into RED)
-        /// </summary>
-        /// <param name="sender"></param>
-        /// <param name="e"></param>
-		private void Main_DragEnter(object sender, DragEventArgs e)
-		{
-			if (!e.Data.GetDataPresent(DataFormats.FileDrop))
-			{
-				e.Effect = DragDropEffects.None;
-				return;
-			}
-			else 
-				e.Effect = DragDropEffects.Copy;			
-		}
-
-        #region ---- Save setting functions
-
-        private void cbKeepSystemFolders_CheckedChanged(object sender, EventArgs e)
+        private void ApplyMinimumSize()
         {
-            if (this.cbKeepSystemFolders.Tag == null)
+            // Width: left-anchored buttons through Show Log, a gap, then the right-anchored Exit button.
+            int gap = deleteBtn.Left - scanBtn.Right;
+            int rightMargin = tabSearch.ClientSize.Width - exitBtn.Right;
+            int minTabWidth = showLogBtn.Right + gap + exitBtn.Width + rightMargin;
+            int minClientWidth = minTabWidth + (ClientSize.Width - tabSearch.ClientSize.Width);
+
+            // Height: the legend (in splitLeftRight.Panel2) must show its last row in full.
+            int minClientHeight = 0;
+            if (iconList.Items.Count > 0)
             {
-                if (!this.cbKeepSystemFolders.Checked)
-                {
-                    if (MessageBox.Show(this, FixText(
-                            nsREDT.Properties.Resources.warning_really_delete), 
-                            nsREDT.Properties.Resources.warning, 
-                            MessageBoxButtons.OKCancel, 
-                            MessageBoxIcon.Asterisk) == DialogResult.Cancel)
-                        this.cbKeepSystemFolders.Checked = true;
-                }
-
-                this.settings.Write("keep_system_folders", this.cbKeepSystemFolders.Checked);
+                Rectangle lastRow = iconList.Items[iconList.Items.Count - 1].Bounds;
+                int border = iconList.Height - iconList.ClientSize.Height;
+                int minPanelHeight = iconList.Top + lastRow.Bottom + border;
+                minClientHeight = minPanelHeight + (ClientSize.Height - splitLeftRight.Panel2.Height);
             }
-            else
-            {
-                this.cbKeepSystemFolders.Tag = null;
-            }
+
+            MinimumSize = SizeFromClientSize(new Size(minClientWidth, minClientHeight));
         }
 
-        private void cbIgnoreHiddenFolders_CheckedChanged(object sender, EventArgs e)
+        private void tbFolder_PreviewKeyDown(object sender, PreviewKeyDownEventArgs e)
         {
-            this.settings.Write("dont_scan_hidden_folders", this.cbIgnoreHiddenFolders.Checked);
+            if (e.KeyCode == Keys.Tab)
+                e.IsInputKey = true;
         }
-
-        private void cbIgnore0kbFiles_CheckedChanged(object sender, EventArgs e)
-        {
-            this.settings.Write("ignore_0kb_files", this.cbIgnore0kbFiles.Checked);
-        }
-
-        private void cbDeleteReadonly_CheckedChanged(object sender, EventArgs e)
-        {
-            this.settings.Write("delete_readonly", cbDeleteReadonly.Checked);
-        }
-
-        private void nuMaxDepth_ValueChanged(object sender, EventArgs e)
-        {
-            this.settings.Write("max_depth", (int)this.nuMaxDepth.Value);
-        }
-        private void nuFolder_ValueChanged(object sender, EventArgs e)
-        {
-            this.settings.Write("max_folder", (int)this.nuMaxFolder.Value);
-            this.maxFolders = (uint)this.nuMaxFolder.Value;
-        }
-
-        private void tbIgnoreFiles_TextChanged(object sender, EventArgs e)
-        {
-            this.settings.Write("ignore_files", ignoreFilesTx.Text);
-        }
-
-        private void tbIgnoreFolders_TextChanged(object sender, EventArgs e)
-        {
-            this.settings.Write("ignore_folders", ignoreFoldersTx.Text);
-        }
-
-     
-        #endregion	
-
-        #region ---- Weblinks
 
         private void JonasJohn_LinkClicked(object sender, LinkLabelLinkClickedEventArgs e)
         {
@@ -1294,399 +976,79 @@ namespace nsREDT
             Process.Start("https://landenlabs.com/index.html");
         }
 
-        #endregion
-
-        #region ---- Context menu items 
-        private void OpenFolderMenu_Click(object sender, EventArgs e)
+        private void GitRepo_LinkClicked(object sender, LinkLabelLinkClickedEventArgs e)
         {
-            this.OpenFolder();
+            Process.Start(gitLink.Text);
         }
 
-        private void DeleteFoldersOnBranchMenu_Click(object sender, EventArgs e)
+        private void AddToExplorer_CheckedChanged(object sender, EventArgs e)
         {
-            // string path = this.GetSelectedFolderPath();
-            TreeNode Node = this.tvFolders.SelectedNode;
-
-            if (Node != null)
-            {
-                DirectoryInfo Folder = (DirectoryInfo)Node.Tag;
-                DoDelete(emptyFolders, Folder.FullName);
-                DisplayStats();
-            }
-        }
-
-        private void ProtectFolderFromBeingDeletedMenu_Click(object sender, EventArgs e)
-        {
-            TreeNode Node = this.tvFolders.SelectedNode;
-
-            if (Node != null)
-            {
-                ProtectNode(Node);
-                DisplayStats();
-            }
-        }
-
-        private void ProtectNode(TreeNode Node)
-        {
-            DirectoryInfo Folder = (DirectoryInfo)Node.Tag;
-
-            if (!this.protectedFolders.ContainsKey(Folder.FullName))
-            {
-                this.protectedFolders.Add(Folder.FullName, Node.ImageKey + "|" + Node.ForeColor.ToArgb().ToString());
-                bool _isEmpty = (Node.ForeColor == Color.Red);
-                UpdateStats(-1, Node.ImageKey, _isEmpty); // back out previous counting of this object.
-                UpdateStats(+1, "protected", _isEmpty);
-            }
-
-            Node.ImageKey = "protected";
-            Node.SelectedImageKey = "protected";
-            Node.ForeColor = Color.Blue;
-
-            if (Node.Parent != null)            
-                ProtectNode(Node.Parent);            
-        }
-
-        private void UnProtectFolderMenu_Click(object sender, EventArgs e)
-        {
-            TreeNode Node = this.tvFolders.SelectedNode;
-
-            if (Node != null)
-                UnProtectNode(Node);
-        }
-
-        private void UnProtectNode(TreeNode Node)
-        {          
-            DirectoryInfo Folder = (DirectoryInfo)Node.Tag;
-
-            if (this.protectedFolders.ContainsKey(Folder.FullName))
-            {
-                string[] BackupValues = ((string)this.protectedFolders[Folder.FullName]).Split('|');
-
-                string ImageKey = BackupValues[0];
-                Color NodeColor = Color.FromArgb(Int32.Parse(BackupValues[1]));
-
-                Node.ImageKey = ImageKey;
-                Node.SelectedImageKey = ImageKey;
-                Node.ForeColor = NodeColor;
-
-                this.protectedFolders.Remove(Folder.FullName);
-
-                foreach (TreeNode SubNode in Node.Nodes) {
-                    this.UnProtectNode(SubNode);                
-                }
-            }
-        }
-
-        private void ProtectFolderMenu_Click(object sender, EventArgs e)
-        {
-            this.mainTab.SelectedIndex = 1;
-
-            TreeNode Node = this.tvFolders.SelectedNode;
-            DirectoryInfo Folder = (DirectoryInfo)Node.Tag;
-
-            this.ignoreFoldersTx.Text += "\r\n" + Folder.FullName;
-        }
-
-        private void MakeWriteableNode(TreeNode Node, bool recurse)
-        {
-            DirectoryInfo Folder = (DirectoryInfo)Node.Tag;
-            bool readOnly = (Folder.Attributes & FileAttributes.ReadOnly) != 0;
-            DirectorySecurity security = Directory.GetAccessControl(Folder.FullName);
-
-            if (readOnly && !this.protectedFolders.ContainsKey(Folder.FullName))
-            {
-                try
-                {
-                    Folder.Attributes -= FileAttributes.ReadOnly;
-
-                    // folder_readonly -> folder
-                    // folder_readonly_trash -> folder_trash_files
-                    string newImageKey = null;
-                    if (Node.ImageKey == "folder_readonly")
-                    {
-                        newImageKey = "folder";
-                        this.stats.counts[Node.ImageKey]--;
-                        this.stats.counts[newImageKey]++;
-                    }
-                    else if (Node.ImageKey == "folder_readonly_trash")
-                    {
-                        newImageKey = "folder_trash_files";
-                        this.stats.counts[Node.ImageKey]--;
-                        this.stats.counts[newImageKey]++;
-                    }
-
-                    if (!string.IsNullOrEmpty(newImageKey))
-                    {
-                        Node.ImageKey = newImageKey;
-                        Node.SelectedImageKey = newImageKey;
-                        Node.ForeColor = Color.Red;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    this.statusLbl.Text = ex.Message;
-                    LogMessage("Make Writable " + Folder.FullName + " " + ex.Message);
-                }
-
-                if (recurse)
-                {
-                    foreach (TreeNode SubNode in Node.Nodes)
-                    {
-                        this.MakeWriteableNode(SubNode, true);
-                    }
-                }
-            }
-        }
-
-        private void MakeFolderWriteableMenu_Click(object sender, EventArgs e)
-        {
-            TreeNode Node = this.tvFolders.SelectedNode;
-
-            if (Node != null)
-                MakeWriteableNode(Node, false);
-            DisplayStats();
-        }
-
-        private void MakeFoldersWriteableMenu_Click(object sender, EventArgs e)
-        {
-            TreeNode Node = this.tvFolders.SelectedNode;
-
-            if (Node != null)
-                MakeWriteableNode(Node, true);
-            DisplayStats();
-        }
-
-        #endregion
-
-
-        private void Main_ResziseEnd(object sender, EventArgs e)
-        {
-            splitLeftRight.SplitterDistance = splitLeftRight.Width - 200;
-            iconList.Columns[0].Width = iconList.Width *2 / 3;
-            iconList.Columns[1].Width = iconList.Width / 3;
-        }
-
-        private void tbFolder_PreviewKeyDown(object sender, PreviewKeyDownEventArgs e)
-        {
-            if (e.KeyCode == Keys.Tab)
-            {
-                e.IsInputKey = true;
-            }
-        }
-
-        #region ---- Directory View
-        private void MainTab_SelectedIndexChanged(object sender, EventArgs e)
-        {
-            if (mainTab.SelectedTab == tabEmpDir)
-            {
-                // Directory Tabular view just opened so fill UI now.
-                LoadDirView();
-            }
-        }
-
-        private void LoadDirView()
-        {
-            Regex regEx = null;
+            if (loading)
+                return;
             try
             {
-                regEx = new Regex(filterTx.Text);
-            }
-            catch (Exception ex)
-            {
-                string regHelp = 
-                          " ---\n"
-                        + " .  Match any character except newline \n"
-                        + "\\w  Match any alphanumeric character \n"
-                        + "\\s  Match any whitespace character \n"
-                        + "\\d  Match any digit \n"
-                        + "\\b  Match the beginning or end of a word \n"
-                        + "^   Match the beginning of the string \n"
-                        + "$   Match the end of the string \n" 
-                        + "\n"
-                        + "*   Repeat previous any number of times \n" 
-                        + "?   Repeat previous zero or one time \n"
-                        + "+   Repeat previous one or more \n";
-                MessageBox.Show("Invalid Filter, " + ex.Message + regHelp);
-                regEx = new Regex(".*");
-            }
-
-            dirView.Items.Clear();
-            dirView.BeginUpdate();
-            ListViewItem item;
-
-            if (emptyFolders != null)
-            foreach (DirectoryInfo dirInfo in emptyFolders)
-            {
-                if (dirView.Items.Count > maxFolders)
-                    break;
-                if (regEx.IsMatch(dirInfo.FullName))
+                if (cbIntegrateIntoWindowsExplorer.Checked)
                 {
-                    item = dirView.Items.Add(dirInfo.FullName);
-                    item.SubItems.Add(dirInfo.Name);
-                    item.SubItems.Add(dirInfo.LastAccessTime.ToString("G"));
-                    item.SubItems.Add(dirInfo.CreationTime.ToString("G"));
-                    item.SubItems.Add(dirInfo.Attributes.ToString());
-                    item.Tag = dirInfo;
-                }
-            }
-            dirView.EndUpdate();
-            dirViewCountTxt.Text = dirView.Items.Count.ToString("d");
-            dirViewDelBtn.Enabled = dirViewIgnoreBtn.Enabled = false;
-        }
-
-        private void applyFltBtn_Click(object sender, EventArgs e)
-        {
-            LoadDirView();
-        }
-
-        /// <summary>
-        /// Delete items from Empty Directory Tabular View.
-        /// </summary>
-        /// <param name="sender"></param>
-        /// <param name="e"></param>
-        private void dirViewDelBtn_Click(object sender, EventArgs e)
-        {
-            UInt32 deletedFolderCount = 0;
-            UInt32 failedFolderCount = 0;
-
-            foreach (ListViewItem item in dirView.SelectedItems)
-            {
-                DirectoryInfo Folder = (DirectoryInfo)item.Tag;
-
-                if (this.SecureDelete(Folder))
-                {
-                    // this.statusLbl.Text = String.Format(nsREDT.Properties.Resources.removing_empty_folders, (i + 1), FolderCount);
-                    this.MarkAsDeleted(Folder);
-                    deletedFolderCount++;
-                    dirView.Items.Remove(item);
+                    using (RegistryKey menu = Registry.ClassesRoot.CreateSubKey(menuName))
+                        menu.SetValue("", Resources.registry_name);
+                    using (RegistryKey cmd = Registry.ClassesRoot.CreateSubKey(command))
+                        cmd.SetValue("", Application.ExecutablePath + " \"%1\"");
                 }
                 else
                 {
-                    this.statusLbl.Text = this.lastMsg;
-                    item.BackColor = Color.LightPink;
-                    this.MarkAsWarning(Folder);
-                    failedFolderCount++;
-                    item.BackColor = Color.LightPink;
+                    Registry.ClassesRoot.DeleteSubKey(command, false);
+                    Registry.ClassesRoot.DeleteSubKey(menuName, false);
                 }
             }
-
-            this.stats.failedCnt += failedFolderCount;
-            this.stats.deleteCnt += deletedFolderCount;
-            if (failedFolderCount != 0 || deletedFolderCount != 0)
-                UpdateDeleteStats(); 
-        }
-
-        private void dirViewIgnBtn_Click(object sender, EventArgs e)
-        {
-            foreach (ListViewItem item in dirView.SelectedItems)
+            catch (Exception ex)
             {
-                DirectoryInfo Folder = (DirectoryInfo)item.Tag;
-                emptyFolders.Remove(Folder);
-                dirView.Items.Remove(item);
+                showMsg(Resources.error + "\n\n" + ex.Message +
+                    "\n\nAdministrator rights are required to change the Explorer menu.");
             }
         }
 
-        private void dirView_SelectedIndexChanged(object sender, EventArgs e)
+        /// <summary>Always shown: these come from user actions, so hiding a repeat makes the action look dead.</summary>
+        private void showMsg(string msg)
         {
-            dirViewCountTxt.Text = dirView.SelectedItems.Count.ToString("d");
-            dirViewDelBtn.Enabled = dirViewIgnoreBtn.Enabled = (dirView.SelectedItems.Count > 0);
+            LogMessage(msg);
+            MessageBox.Show(this, msg, Text);
         }
+
         #endregion
 
-        #region ---- Log File
-        /// <summary>
-        /// Allow Tab to auto-complete built-in file search.
-        /// </summary>
+        #region ---- Log file (thread-safe; called from delete worker)
+
         private void LogTb_PreviewKeyDown(object sender, PreviewKeyDownEventArgs e)
         {
             if (e.KeyCode == Keys.Tab)
                 e.IsInputKey = true;
         }
 
-        /// <summary>
-        /// If Log File present, display it.
-        /// </summary>
-        private void ShowLogBtn_Click(object sender, EventArgs e)
-        {
-            CloseLogFile();
-            if (logTb.Text.Length != 0 && File.Exists(logTb.Text))
-            {
-                try
-                {
-                    Process.Start(logTb.Text);
-                }
-                catch {
-					showMsg("Empty log file or invalid log file path, see settings");
-				}
-            }
-        }
-
         private void LogTb_TextChanged(object sender, EventArgs e)
         {
-            this.showLogBtn.Enabled = logTb.Text.Length != 0;
-			if (!File.Exists(logTb.Text))
-				this.logTb.ForeColor = Color.Red;
-			else
-				this.logTb.ForeColor = Color.Black;
-		}
-
-        TextWriter logWriter = null;
-        string lastMsg = string.Empty;
-
-        /// <summary>
-        /// Open Log file for writting.
-        /// </summary>
-        private void OpenLogFile()
-        {
-            settings.Write("log_file", logTb.Text);
             CloseLogFile();
-
-            // bool append = true;
-            try
-            {
-                var fileStream = new FileStream(logTb.Text, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
-                logWriter = new StreamWriter(fileStream);   // logTb.Text, append);
-            }
-            catch (Exception ex)
-            {
-                showMsg(ex + " " + logTb.Text);
-            }
+            showLogBtn.Enabled = logTb.Text.Length != 0;
+            logTb.ForeColor = File.Exists(logTb.Text) ? Color.Black : Color.Red;
         }
-
-        /// <summary>
-        /// Save message to log file (if present).
-        /// </summary>
-        /// <param name="msg"></param>
-        private void LogMessage(string msg)
-        {
-            if (logWriter == null)
-                OpenLogFile();
-            this.lastMsg = msg;
-            string logMsg = DateTime.Now.ToString() + " " + msg;
-            if (logWriter != null)
-                logWriter.WriteLine(logMsg);
-            else
-                System.Diagnostics.Trace.WriteLine(logMsg);
-        }
-
-        private void CloseLogFile()
-        {
-            if (logWriter != null)
-                logWriter.Close();
-            logWriter = null;
-        }
-        #endregion
 
         private void logBtn_Click(object sender, EventArgs e)
         {
-            this.setLogFileDlg.FileName = logTb.Text;
-            if (this.setLogFileDlg.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+            setLogFileDlg.FileName = logTb.Text;
+            if (setLogFileDlg.ShowDialog() == DialogResult.OK)
+                logTb.Text = setLogFileDlg.FileName;
+        }
+
+        private void ShowLogBtn_Click(object sender, EventArgs e)
+        {
+            CloseLogFile();
+            try
             {
-                if (this.setLogFileDlg.FileName != logTb.Text)
-                {
-                    CloseLogFile();
-                    logTb.Text = this.setLogFileDlg.FileName;
-                }
+                if (File.Exists(logTb.Text))
+                    Process.Start(logTb.Text);
+            }
+            catch
+            {
+                showMsg("Empty log file or invalid log file path, see settings");
             }
         }
 
@@ -1695,15 +1057,43 @@ namespace nsREDT
             ShowLogBtn_Click(sender, e);
         }
 
-		HashSet<string> shownMsgs = new HashSet<string>();
-		private void showMsg(string msg) {
-			showMsg(msg, "");
-		}
-		private void showMsg(string msg, string arg) {
-			if (!shownMsgs.Contains(msg) && shownMsgs.Count < 20) {
-				shownMsgs.Add(msg);
-				MessageBox.Show(msg, arg);
-			}
-		}
+        private string logPath;   // Captured on the UI thread so workers never touch logTb.
+
+        private void LogMessage(string msg)
+        {
+            string line = DateTime.Now + " " + msg;
+            lock (logLock)
+            {
+                if (logWriter == null && !string.IsNullOrEmpty(logPath))
+                {
+                    try
+                    {
+                        logWriter = new StreamWriter(new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite));
+                    }
+                    catch (Exception ex)
+                    {
+                        Trace.WriteLine(ex.Message + " " + logPath);
+                        logPath = null;     // Don't retry on every message.
+                    }
+                }
+                if (logWriter != null)
+                    logWriter.WriteLine(line);
+                else
+                    Trace.WriteLine(line);
+            }
+        }
+
+        private void CloseLogFile()
+        {
+            lock (logLock)
+            {
+                if (logWriter != null)
+                    logWriter.Close();
+                logWriter = null;
+                logPath = logTb.Text;
+            }
+        }
+
+        #endregion
     }
 }

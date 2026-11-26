@@ -104,6 +104,7 @@
             this.tabAbout = new System.Windows.Forms.TabPage();
             this.website1Lb = new System.Windows.Forms.Label();
             this.dlangLink = new System.Windows.Forms.LinkLabel();
+            this.gitLink = new System.Windows.Forms.LinkLabel();
             this.dlangLb = new System.Windows.Forms.Label();
             this.horzLine = new System.Windows.Forms.Panel();
             this.hintsLb = new System.Windows.Forms.Label();
@@ -571,7 +572,6 @@
             this.cbDeleteReadonly.TabIndex = 5;
             this.cbDeleteReadonly.Text = "Delete Readonly";
             this.cbDeleteReadonly.UseVisualStyleBackColor = true;
-            this.cbDeleteReadonly.CheckedChanged += new System.EventHandler(this.cbDeleteReadonly_CheckedChanged);
             // 
             // cbIgnoreHiddenFolders
             // 
@@ -582,7 +582,6 @@
             this.cbIgnoreHiddenFolders.TabIndex = 4;
             this.cbIgnoreHiddenFolders.Text = "Don\'t scan hidden folders";
             this.cbIgnoreHiddenFolders.UseVisualStyleBackColor = true;
-            this.cbIgnoreHiddenFolders.CheckedChanged += new System.EventHandler(this.cbIgnoreHiddenFolders_CheckedChanged);
             // 
             // cbKeepSystemFolders
             // 
@@ -608,7 +607,6 @@
             this.cbIgnore0kbFiles.TabIndex = 3;
             this.cbIgnore0kbFiles.Text = "Folders with files that are all \r\n0kb count as empty";
             this.cbIgnore0kbFiles.UseVisualStyleBackColor = true;
-            this.cbIgnore0kbFiles.CheckedChanged += new System.EventHandler(this.cbIgnore0kbFiles_CheckedChanged);
             // 
             // grpAdvanced
             // 
@@ -671,7 +669,6 @@
             0,
             0,
             0});
-            this.nuMaxDepth.ValueChanged += new System.EventHandler(this.nuMaxDepth_ValueChanged);
             // 
             // nuMaxFolder
             // 
@@ -690,7 +687,6 @@
             0,
             0,
             0});
-            this.nuMaxFolder.ValueChanged += new System.EventHandler(this.nuFolder_ValueChanged);
             // 
             // label7
             // 
@@ -752,7 +748,6 @@
             this.ignoreFilesTx.Size = new System.Drawing.Size(265, 183);
             this.ignoreFilesTx.TabIndex = 5;
             this.ignoreFilesTx.WordWrap = false;
-            this.ignoreFilesTx.TextChanged += new System.EventHandler(this.tbIgnoreFiles_TextChanged);
             // 
             // label2
             // 
@@ -799,7 +794,6 @@
             this.ignoreFoldersTx.Size = new System.Drawing.Size(265, 183);
             this.ignoreFoldersTx.TabIndex = 6;
             this.ignoreFoldersTx.WordWrap = false;
-            this.ignoreFoldersTx.TextChanged += new System.EventHandler(this.tbIgnoreFolders_TextChanged);
             // 
             // label10
             // 
@@ -1001,6 +995,7 @@
             this.tabAbout.BackgroundImageLayout = System.Windows.Forms.ImageLayout.Stretch;
             this.tabAbout.Controls.Add(this.website1Lb);
             this.tabAbout.Controls.Add(this.dlangLink);
+            this.tabAbout.Controls.Add(this.gitLink);
             this.tabAbout.Controls.Add(this.dlangLb);
             this.tabAbout.Controls.Add(this.horzLine);
             this.tabAbout.Controls.Add(this.hintsLb);
@@ -1042,7 +1037,19 @@
             this.dlangLink.TabStop = true;
             this.dlangLink.Text = "https://landenlabs.com/index.html";
             this.dlangLink.LinkClicked += new System.Windows.Forms.LinkLabelLinkClickedEventHandler(this.DennisLang_LinkClicked);
-            // 
+            //
+            // gitLink
+            //
+            this.gitLink.AutoSize = true;
+            this.gitLink.BackColor = System.Drawing.Color.Transparent;
+            this.gitLink.Location = new System.Drawing.Point(120, 98);
+            this.gitLink.Name = "gitLink";
+            this.gitLink.Size = new System.Drawing.Size(200, 13);
+            this.gitLink.TabIndex = 28;
+            this.gitLink.TabStop = true;
+            this.gitLink.Text = "https://github.com/landenlabs/cs-redt";
+            this.gitLink.LinkClicked += new System.Windows.Forms.LinkLabelLinkClickedEventHandler(this.GitRepo_LinkClicked);
+            //
             // dlangLb
             // 
             this.dlangLb.AutoSize = true;
@@ -1051,7 +1058,7 @@
             this.dlangLb.Name = "dlangLb";
             this.dlangLb.Size = new System.Drawing.Size(94, 13);
             this.dlangLb.TabIndex = 20;
-            this.dlangLb.Text = "Dennis Lang 2012";
+            this.dlangLb.Text = "LanDen Labs - Dennis Lang 2026";
             // 
             // horzLine
             // 
@@ -1105,7 +1112,7 @@
             this.label13.Name = "label13";
             this.label13.Size = new System.Drawing.Size(373, 16);
             this.label13.TabIndex = 7;
-            this.label13.Text = "Credits (RED/t is 90% code provided by Jonas John\'s RED):";
+            this.label13.Text = "Credits (RED/t based off of Jonas John\'s RED):";
             // 
             // logoBox
             // 
@@ -1279,6 +1286,7 @@
         private System.Windows.Forms.ColumnHeader colType;
         private System.Windows.Forms.ColumnHeader colCount;
         private System.Windows.Forms.LinkLabel dlangLink;
+        private System.Windows.Forms.LinkLabel gitLink;
         private System.Windows.Forms.ToolStripMenuItem deleteFoldersOnBranchMenu;
         private System.Windows.Forms.TabPage tabEmpDir;
         private System.Windows.Forms.ListView dirView;

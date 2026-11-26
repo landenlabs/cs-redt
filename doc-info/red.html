@@ -1,114 +1,113 @@
-<html>
-
+<!DOCTYPE html>
+<html lang="en">
 <head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RED/T - Remove Empty Directories with Trash</title>
 <style>
-BODY {
-    color: #ffffff;
-	background-image: url("dblueBg.jpg");
-}
-
-.LIw { color:yellow; }
-LI { color:White; }
-H2 { color:Orange; }
-
+  body {
+    margin: 0;
+    padding: 24px;
+    font-family: Segoe UI, Arial, sans-serif;
+    line-height: 1.5;
+    color: #e8e8e8;
+    background: #2b2f36;
+  }
+  main { max-width: 900px; margin: 0 auto; }
+  header { display: flex; align-items: center; gap: 16px; }
+  header img { width: 64px; height: 64px; }
+  h1 { margin: 0; font-size: 1.8em; }
+  h1 small { display: block; font-size: 0.55em; color: #ff6b6b; font-weight: normal; }
+  h2 { color: orange; border-bottom: 1px solid #555; padding-bottom: 4px; margin-top: 32px; }
+  a { color: #8fd3ff; }
+  li { margin: 4px 0; }
+  code { background: #1e2126; padding: 1px 5px; border-radius: 3px; color: #ffd479; }
+  figure { margin: 24px 0; }
+  figure img { max-width: 100%; border: 1px solid #555; }
+  figcaption { color: #bbb; font-size: 0.9em; margin-top: 4px; }
+  footer { margin-top: 40px; color: #aaa; font-size: 0.9em; }
 </style>
-
-<title>Dennis Lang Source code and performance metrics</title>
 </head>
+<body>
+<main>
 
-<BODY bgcolor="#404040" vlink="#f0fff0" hlink="#80ff80" alink="#80ff00" link=#ffffff>
+<header id="top">
+  <img src="redt64.png" alt="RED/T logo">
+  <h1>RED/T v4.12
+    <small>Remove Empty Directories with Trash</small>
+  </h1>
+</header>
 
-<table>
-<tr>
-  <td><img alt="logo" src="logo.png">
-  
-
-  <td> 
-    <span style="font-size:x-large; font-weight:bold;";> Welcome to Dennis Lang's</span> <br>
-    <span style="font-size:large; color:#ff0000;"> Source Code and Performance Metrics </span><br>
-    <p>
-    lang.dennis<b>@</b>landenlabs.com <br>Linkedin: http://www.linkedin.com/pub/1/119/293 <p>
-    Updated: 22-Aug-2009
-    <p>
-    <a href="https://landenlabs.com/index.html" color=blue > [ To Main Page ] </a>
-
-
-    <!-- Use of this code assumes agreement with the Google Custom Search Terms of Service. -->
-    <!-- The terms of service are available at /coop/docs/cse/tos.html -->
-    <form name="cse" id="searchbox" action="http://www.google.com/cse">
-      <input type="hidden" name="cref" value="" />
-      <input type="hidden" name="ie" value="utf-8" />
-      <input type="hidden" name="hl" value="" />
-      <input type="hidden" name="sitesearch" value="landenlabs.com/" />
-      <input name="q" type="text" size="40" />
-      <input type="submit" name="sa" value="Search" />
-    </form>
-    <script type="text/javascript" src="http://www.google.com/cse/tools/onthefly?form=searchbox&lang="></script>
-
-</table>
-
-<a name=top>
-<a name=agifcreator>
 <p>
-<hr>
-<p>
-<h2>C# Remove Empty Directories (RED) - v2.2 (Dec 2009)</h2>
-
-<table frame="box">
- <tr>
-  <td width="80">
-   <img src="red-logo.png">
-  <td>
-    <span style="font-size:120%">Download:</span>
-    <li> Download source code: <a href="red-v2.2-src.zip"> <b> Red-v2.2-src.zip  </b></a>
-		<li> Download executable: <a href="red-v2.2.exe"> <b> Red-v2.2.exe  </b></a>
-</table>
-
+  LanDen Labs - Dennis Lang 2026<br>
+  Website: <a href="https://landenlabs.com/index.html">https://landenlabs.com</a><br>
+  Source code: <a href="https://github.com/landenlabs/cs-redt">https://github.com/landenlabs/cs-redt</a>
+</p>
 
 <h2>Description</h2>
-
-  C# Application to remove empty directories.
-	This program was written by Jonas David John (
-	<a href="http://www.jonasjohn.de/">http://www.jonasjohn.de/</a>).
-    I modified the program to fix a few bugs, add stats to the legend, add additional menu picks and add the List view tab.
-
-	
-
-
-<h2>Features include:</h2>
-<blockquote>
-    <li class=LIw> Define which files maybe present in empty directory
-    <li class=LIw> Mark directories to permanently ignore or temporarily ignore
-    <li class=LIw> View empty directories as Tree or List view.
-    <li class=LIw> Delete All, Branch or selected directories.
-</blockquote>
-
 <p>
-<img src="red-screen1.png" alt="red-screen1"> 
-<p>
+  RED/T is a Windows (C#, .NET Framework 4.8) application that finds and deletes directories
+  that are empty, or that contain only "trash" files such as <code>*.tmp</code>,
+  <code>desktop.ini</code> or <code>Thumbs.db</code>.
+  Results are shown as a tree and as a list so you can review them before anything is deleted.
+</p>
 
-<p>
-<img src="red-screen2.png" alt="red-screen2"> 
-<p>
+<h2>Features</h2>
+<ul>
+  <li>Scan one or more folders (separate paths with <code>;</code>), drag-and-drop a folder onto the window,
+      or start from the Windows Explorer folder menu.</li>
+  <li>Define which files count as trash: exact names, wildcards (<code>*.tmp</code>) or
+      regular expressions (<code>/pattern/</code>), plus an option to treat 0&nbsp;KB files as trash.</li>
+  <li>Skip hidden folders, system folders, junctions/symbolic links and any folder matching your ignore list.</li>
+  <li>Fast parallel scan; the tree and legend counts update while the scan runs, and it can be cancelled at any time.</li>
+  <li>Legend shows how many folders of each type were found; click a legend entry to expand only those folders.</li>
+  <li>Delete all found folders, one branch, or selected folders. Trash files are removed first, and a folder is
+      only deleted if it is then truly empty.</li>
+  <li>Protect folders for this session, or add them to the permanent ignore list.</li>
+  <li>Make read-only folders writeable so they can be deleted.</li>
+  <li>EmptyDirs tab: filter the list with a regular expression, sort by any column, and right-click to
+      <b>Delete</b> or <b>Open</b> folders in Explorer.</li>
+  <li>Runs with normal permissions; press <b>As Admin</b> to restart elevated when protected folders need it.</li>
+  <li>Every deletion is written to a log file.</li>
+</ul>
 
-<p>
-<img src="red-screen3.png" alt="red-screen3"> 
-<p>
+<h2>Screens</h2>
 
-<p>
-<img src="red-screen4.png" alt="red-screen4"> 
-<p>
+<figure>
+  <img src="../screens/main-on-open.png" alt="Main page on open">
+  <figcaption>Main page on open</figcaption>
+</figure>
 
-<a href=#top> Top </a>
+<figure>
+  <img src="../screens/main-running.png" alt="Main page while scanning">
+  <figcaption>Main page while scanning - tree view, legend counts and progress</figcaption>
+</figure>
 
-<p> 
-<div style="background-color:grey;">
-<img src="/~lang.dennis/site/exec/counter.cgi">
-</div>
+<figure>
+  <img src="../screens/settings.png" alt="Settings">
+  <figcaption>Settings - trash file patterns, folders to skip and scan options</figcaption>
+</figure>
+
+<figure>
+  <img src="../screens/empty-dirs.png" alt="Empty directories list">
+  <figcaption>EmptyDirs list view - filter, sort, right-click for Delete / Open</figcaption>
+</figure>
+
+<figure>
+  <img src="../screens/about.png" alt="About">
+  <figcaption>About</figcaption>
+</figure>
+
+<h2>Credits</h2>
 <p>
+  RED/T is based off of Jonas John's RED (Remove Empty Directories), Copyright &copy; 2006-2007 Jonas John,
+  open source under the GPL license - <a href="http://www.jonasjohn.de/">www.jonasjohn.de</a>.
+</p>
 
+<footer>
+  <a href="#top">Top</a>
+</footer>
+
+</main>
 </body>
 </html>
-
-
-

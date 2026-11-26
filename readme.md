@@ -5,7 +5,7 @@ redt
 Please read [documentation on website](https://landenlabs.com/cs_red/red.html) for latest notes.
 
 ## Author / credits
-![](doc-info/logo.png)
+![LanDen Labs](screens/landenlabs.webp)
 
 Author:
   Dennis Lang 2009-2025
@@ -27,12 +27,24 @@ I modified the program to fix a few bugs, add stats to the legend, add additiona
 
 ### Screens
 
-![main](doc-info/redt-main.png)
+Main page on open
 
-![settings](doc-info/redt-settings.png)
+![main on open](screens/main-on-open.png)
 
-![history](doc-info/redt-empty-history.png)
+Main page while scanning (tree view, legend counts and progress)
 
-![about](doc-info/redt-about.png)
+![main running](screens/main-running.png)
+
+Settings
+
+![settings](screens/settings.png)
+
+Empty directories list view (right-click for Delete / Open)
+
+![empty dirs](screens/empty-dirs.png)
+
+About
+
+![about](screens/about.png)
 
 [Top](#top)
