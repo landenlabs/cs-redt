@@ -47,4 +47,12 @@ About
 
 ![about](screens/about.png)
 
+## License
+
+RED/T is open source under the [Apache License 2.0](LICENSE).
+
+## Privacy
+
+RED/T collects no data and makes no network connections. See the [privacy policy](docs/privacy.md).
+
 [Top](#top)
