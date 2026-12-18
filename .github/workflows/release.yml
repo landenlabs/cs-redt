@@ -1,0 +1,74 @@
+name: Build and release redt.exe
+
+# Triggered by the tag that ..\..\..\common\set-version.ps1 pushes, e.g.:
+#   ..\..\..\common\set-version.ps1 4.13 "release notes"
+# The tag must match AssemblyVersion in REDT/Properties/AssemblyInfo.cs (the build fails if it doesn't).
+# "Run workflow" (workflow_dispatch) builds the same artifact without creating a release.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  release:
+    runs-on: windows-latest
+    permissions:
+      contents: write   # required to create the release and upload assets
+    env:
+      SOLUTION: REDT/REDT.sln
+      ASSEMBLY_INFO: REDT/Properties/AssemblyInfo.cs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read version
+        id: version
+        shell: pwsh
+        run: |
+          $m = Select-String -Path $env:ASSEMBLY_INFO -Pattern 'AssemblyVersion\s*\(\s*"([^"]+)"'
+          if (-not $m) { throw "AssemblyVersion not found in $env:ASSEMBLY_INFO." }
+          $version = $m.Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match AssemblyVersion $version (expected v$version)."
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "Version: $version"
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build Release
+        shell: pwsh
+        run: |
+          msbuild $env:SOLUTION -m -p:Configuration=Release "-p:Platform=Any CPU" -verbosity:minimal -nologo
+          if ($LASTEXITCODE -ne 0) { throw "MSBuild failed (exit $LASTEXITCODE)." }
+
+      - name: Collect artifacts
+        shell: pwsh
+        run: |
+          $exe = 'REDT/bin/Release/REDT.exe'
+          if (-not (Test-Path $exe)) { throw "$exe was not built." }
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          Copy-Item $exe artifacts/redt.exe
+          Compress-Archive -Path artifacts/redt.exe -DestinationPath "artifacts/redt-${{ steps.version.outputs.version }}.zip" -Force
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: redt-${{ steps.version.outputs.version }}
+          path: artifacts/*
+
+      - name: Create GitHub Release and upload assets
+        if: ${{ github.ref_type == 'tag' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          body: Release ${{ github.ref_name }}
+          draft: false
+          prerelease: false
+          files: |
+            artifacts/redt.exe
+            artifacts/redt-${{ steps.version.outputs.version }}.zip
