@@ -1,6 +1,6 @@
 redt
 
-### C# Remove Empty Directories with Trash <!-- VERSION -->v4.12 - <!-- DATE -->Jan-2025
+### C# Remove Empty Directories with Trash <!-- VERSION -->v6.12.15 - <!-- DATE -->18-Dec-2026
 
 Please read [documentation on website](https://landenlabs.com/cs_red/red.html) for latest notes.
 
