@@ -131,6 +131,7 @@
       <DependentUpon>Main.cs</DependentUpon>
     </Compile>
     <Compile Include="FolderScanner.cs" />
+    <Compile Include="WindowsProtection.cs" />
     <Compile Include="ListViewColumnSorter.cs" />
     <Compile Include="Program.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />

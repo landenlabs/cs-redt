@@ -28,6 +28,7 @@ namespace nsREDT
             public EventType Type;
             public DirectoryInfo Dir;
             public bool HasTrash;
+            public string WinReason;    // Why Windows protects the folder, or null.
         }
 
         /// <summary>Per tree-node state (stored in TreeNode.Tag). Only touched on the UI thread.</summary>
@@ -37,6 +38,7 @@ namespace nsREDT
             public TreeNode Node;
             public bool IsRoot, IsEmpty, HasTrash, Deletable, Protected, Deleted, Failed;
             public string BaseKey = "folder";
+            public string WinReason;    // Why Windows protects the folder (never deleted), or null.
             public bool WillDelete { get { return Deletable && !Protected && !Deleted; } }
         }
 
@@ -233,6 +235,12 @@ namespace nsREDT
             ImageList imageList = new ImageList();
             iconList.SmallImageList = imageList;
             iconList.StateImageList = imageList;
+            iconList.MultiSelect = false;
+            iconList.HideSelection = false;     // Keep the active filter row highlighted.
+            iconList.MouseDown += IconList_MouseDown;
+            iconList.MouseClick += IconList_MouseClick;
+            tvFolders.ShowNodeToolTips = true;
+            AddWindowsProtectedIcon();
 
             AddLegendIcon(imageList, "home", Resources.icon_root);
             AddLegendIcon(imageList, "folder", Resources.icon_default);
@@ -243,6 +251,7 @@ namespace nsREDT
             AddLegendIcon(imageList, "folder_lock_trash_files", Resources.icon_locked_trash);
             AddLegendIcon(imageList, "folder_readonly", Resources.icon_readonly_folder);
             AddLegendIcon(imageList, "folder_readonly_trash", Resources.icon_readonly_trash);
+            AddLegendIcon(imageList, "folder_windows", "Windows protected");
             AddLegendColor(imageList, Color.Transparent, "");
             AddLegendColor(imageList, Color.Transparent, "ColorKey:");
             AddLegendIcon(imageList, "folder_warning", Resources.icon_warning);
@@ -251,6 +260,22 @@ namespace nsREDT
             AddLegendColor(imageList, Color.Gray, "Will not touch");
             AddLegendColor(imageList, Color.Red, "Will be deleted");
             AddLegendColor(imageList, Color.Blue, "Protected");
+        }
+
+        /// <summary>"folder_windows" icon: the plain folder with the Windows security shield overlaid.</summary>
+        private void AddWindowsProtectedIcon()
+        {
+            Size size = ilFolderIcons.ImageSize;
+            Bitmap image = new Bitmap(size.Width, size.Height);
+            using (Graphics g = Graphics.FromImage(image))
+            {
+                g.Clear(ilFolderIcons.TransparentColor);
+                g.DrawImage(ilFolderIcons.Images["folder"], 0, 0, size.Width, size.Height);
+                int s = size.Width * 2 / 3;
+                using (Icon shield = new Icon(SystemIcons.Shield, s, s))
+                    g.DrawIcon(shield, new Rectangle(size.Width - s, size.Height - s, s, s));
+            }
+            ilFolderIcons.Images.Add("folder_windows", image);
         }
 
         private void AddLegendIcon(ImageList imageList, string key, string label)
@@ -320,6 +345,13 @@ namespace nsREDT
                 info.BaseKey = trash ? "folder_readonly_trash" : "folder_readonly";
                 info.Deletable &= cbDeleteReadonly.Checked;
             }
+            if (info.WinReason != null)
+            {
+                // Desktop, Documents, OneDrive, ... are often ReadOnly too, but that is only
+                // Explorer's "customized folder" flag; Windows protection overrides it.
+                info.BaseKey = "folder_windows";
+                info.Deletable = false;
+            }
         }
 
         /// <summary>Apply icon and color from the folder state.</summary>
@@ -332,6 +364,53 @@ namespace nsREDT
             SetNodeKey(info.Node, key);
             info.Node.ForeColor = info.Protected ? Color.Blue
                 : (info.IsRoot ? Color.Black : (info.WillDelete ? Color.Red : Color.Gray));
+
+            string description;
+            if (!IconDescriptions.TryGetValue(key, out description))
+                description = key;
+            if (info.WinReason != null)
+                description += "\n" + info.WinReason;
+            string action = info.IsRoot ? null
+                : info.Protected ? "Protected - will not be deleted"
+                : info.Deleted ? null
+                : info.WillDelete ? "Will be deleted"
+                : "Will not touch";
+            info.Node.ToolTipText = action == null ? description : description + "\n" + action;
+        }
+
+        /// <summary>Readable meaning of each tree icon, shown as the tree node hover text.</summary>
+        private static readonly Dictionary<string, string> IconDescriptions = new Dictionary<string, string>
+        {
+            { "home", "Root folder (scan start)" },
+            { "folder", "Folder" },
+            { "folder_trash_files", "Folder containing only trash files" },
+            { "folder_hidden", "Hidden folder" },
+            { "folder_hidden_trash_files", "Hidden folder containing only trash files" },
+            { "folder_lock", "System (locked) folder" },
+            { "folder_lock_trash_files", "System (locked) folder containing only trash files" },
+            { "folder_readonly", "Readonly folder" },
+            { "folder_readonly_trash", "Readonly folder containing only trash files" },
+            { "folder_windows", "Windows protected folder" },
+            { "folder_warning", "Could not delete folder (see log)" },
+            { "protected", "Protected folder" },
+            { "deleted", "Deleted folder" },
+        };
+
+        // Legend row that was already selected when the mouse went down; clicking it again clears the filter.
+        private ListViewItem legendToggleItem;
+
+        private void IconList_MouseDown(object sender, MouseEventArgs e)
+        {
+            ListViewItem hit = iconList.GetItemAt(e.X, e.Y);
+            legendToggleItem = e.Button == MouseButtons.Left && hit != null && hit.Selected ? hit : null;
+        }
+
+        private void IconList_MouseClick(object sender, MouseEventArgs e)
+        {
+            ListViewItem item = legendToggleItem;
+            legendToggleItem = null;
+            if (item != null && item == iconList.GetItemAt(e.X, e.Y))
+                item.Selected = false;      // Fires SelectedIndexChanged -> restores the unfiltered tree.
         }
 
         private void iconList_SelectedIndexChanged(object sender, EventArgs e)
@@ -440,7 +519,7 @@ namespace nsREDT
                 while (events.TryDequeue(out ev))
                 {
                     if (ev.Type == EventType.Found)
-                        AddEmptyFolder(ev.Dir, ev.HasTrash);
+                        AddEmptyFolder(ev.Dir, ev.HasTrash, ev.WinReason);
                     else
                         MarkDeleteResult(ev.Dir, ev.Type == EventType.Deleted);
                 }
@@ -498,7 +577,8 @@ namespace nsREDT
                 AddRootNode(root);
 
             scanner = new FolderScanner(matcher,
-                (dir, hasTrash) => events.Enqueue(new FolderEvent { Type = EventType.Found, Dir = dir, HasTrash = hasTrash }))
+                (dir, hasTrash, winReason) => events.Enqueue(new FolderEvent
+                    { Type = EventType.Found, Dir = dir, HasTrash = hasTrash, WinReason = winReason }))
             {
                 MaxDepth = (int)nuMaxDepth.Value,
                 IgnoreHiddenFolders = cbIgnoreHiddenFolders.Checked,
@@ -547,7 +627,7 @@ namespace nsREDT
         {
             if (dir2Tree.ContainsKey(PathKey(dir)))
                 return;
-            FolderInfo info = new FolderInfo { Dir = dir, IsRoot = true };
+            FolderInfo info = new FolderInfo { Dir = dir, IsRoot = true, WinReason = WindowsProtection.GetReason(dir, false) };
             info.Node = new TreeNode(dir.FullName) { Tag = info };
             tvFolders.Nodes.Add(info.Node);
             dir2Tree.Add(PathKey(dir), info.Node);
@@ -562,7 +642,7 @@ namespace nsREDT
             if (dir2Tree.TryGetValue(PathKey(dir), out node))
                 return node;
 
-            FolderInfo info = new FolderInfo { Dir = dir };
+            FolderInfo info = new FolderInfo { Dir = dir, WinReason = WindowsProtection.GetReason(dir, false) };
             info.Node = new TreeNode(dir.Name) { Tag = info };
             Classify(info);
             ApplyVisual(info);
@@ -573,13 +653,14 @@ namespace nsREDT
             return info.Node;
         }
 
-        private void AddEmptyFolder(DirectoryInfo dir, bool hasTrash)
+        private void AddEmptyFolder(DirectoryInfo dir, bool hasTrash, string winReason)
         {
             TreeNode node = FindOrCreateNode(dir);
             FolderInfo info = (FolderInfo)node.Tag;
             info.Dir = dir;
             info.IsEmpty = true;
             info.HasTrash = hasTrash;
+            info.WinReason = winReason;
             Classify(info);
             ApplyVisual(info);
             emptyFolders.Add(info);
@@ -785,7 +866,8 @@ namespace nsREDT
             FolderInfo info = (FolderInfo)node.Tag;
             try
             {
-                if (!info.Protected && (info.Dir.Attributes & FileAttributes.ReadOnly) != 0)
+                // Skip Windows protected folders: their ReadOnly flag tells Explorer to apply desktop.ini.
+                if (!info.Protected && info.WinReason == null && (info.Dir.Attributes & FileAttributes.ReadOnly) != 0)
                 {
                     info.Dir.Attributes &= ~FileAttributes.ReadOnly;
                     Classify(info);

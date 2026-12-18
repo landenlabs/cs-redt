@@ -89,7 +89,8 @@ namespace nsREDT
         public string[] IgnoreFolders = new string[0];
 
         private readonly TrashMatcher matcher;
-        private readonly Action<DirectoryInfo, bool> onEmptyFolder;   // (folder, hasTrashFiles)
+        // (folder, hasTrashFiles, why Windows protects it or null)
+        private readonly Action<DirectoryInfo, bool, string> onEmptyFolder;
         private CancellationToken token;
 
         private int folderCount, emptyCount, ignoredCount;
@@ -100,7 +101,7 @@ namespace nsREDT
         /// <summary>Most recently visited folder (for status display only).</summary>
         public volatile string CurrentFolder = string.Empty;
 
-        public FolderScanner(TrashMatcher matcher, Action<DirectoryInfo, bool> onEmptyFolder)
+        public FolderScanner(TrashMatcher matcher, Action<DirectoryInfo, bool, string> onEmptyFolder)
         {
             this.matcher = matcher;
             this.onEmptyFolder = onEmptyFolder;
@@ -148,7 +149,11 @@ namespace nsREDT
             if (isEmpty && depth > 1)
             {
                 Interlocked.Increment(ref emptyCount);
-                onEmptyFolder(dir, hasTrash);
+                string protectedReason = WindowsProtection.GetReason(dir, true);
+                onEmptyFolder(dir, hasTrash, protectedReason);
+                // A folder Windows protects stays, so its parent is not empty either.
+                if (protectedReason != null)
+                    return false;
             }
             return isEmpty;
         }
